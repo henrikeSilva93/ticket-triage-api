@@ -2,7 +2,7 @@
 
 Projeto de estudo: API que recebe chamados de usuários e os categoriza com um agente de IA (Vercel AI SDK), roteando chamados de alta criticidade para uma fila humana e os de baixa criticidade para uma fila de IA. Usuários da fila humana podem pegar chamados para tratar, registrar andamentos e finalizá-los (ainda sem autenticação).
 
-A especificação completa (modelo de dados, regras de negócio e histórico da implementação) está em [`spec.md`](./spec.md).
+A especificação completa (modelo de dados, regras de negócio e histórico da implementação) está em [`spec.md`](./spec.md). O resultado do checkup de segurança (OWASP, com achados, correções e riscos aceitos) está em [`SECURITY.md`](./SECURITY.md).
 
 ## Stack
 
@@ -22,6 +22,8 @@ npm run db:migrate
 npm run dev
 ```
 
+Por padrão o servidor escuta em `127.0.0.1:3000`. Configure `HOST` e `PORT` no `.env` se precisar expor em outro endereço (ex.: `HOST=0.0.0.0` em containers/proxies, sempre atrás de HTTPS).
+
 ## Scripts
 
 | Script | Descrição |
@@ -35,6 +37,17 @@ npm run dev
 | `npm run db:generate` | Gera migration a partir do schema Drizzle |
 | `npm run db:migrate` | Aplica as migrations no banco SQLite |
 | `npm run db:studio` | Abre o Drizzle Studio |
+
+## Segurança
+
+O checkup OWASP completo está em [`SECURITY.md`](./SECURITY.md). Resumo do que já está aplicado:
+
+- **Ainda sem autenticação (risco aceito):** o `userId` continua vindo no body das requisições; qualquer cliente pode se passar por outro usuário. Isso é uma decisão de escopo documentada em `SECURITY.md` (SEC-01) e deve ser corrigido antes de exposição pública real.
+- **Validação estrita (Zod):** limites de tamanho para nome (`2–100`), e-mail (`≤ 254`), texto do chamado (`3–1000`) e andamento (`1–1000`, uma única linha); UUID obrigatório em `userId` e `:id`; caracteres de controle bloqueados.
+- **Limites de abuso:** body JSON de até `16 KB`, timeout de requisição de `15 s`, rate limit global de `100 req/min` por IP e de `20 req/min` em `POST /user` e `POST /tickets/add`, além de limite acumulado de `20.000` caracteres em `ticket_handlers.updates`.
+- **Headers e XSS:** `@fastify/helmet` com CSP restritiva (`default-src 'none'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` e respostas somente JSON. A API não sanitiza destrutivamente `<script>` etc.: o cliente deve escapar os dados ao renderizar.
+- **Prompt injection:** o agente de triagem instrui o modelo a tratar o chamado como dado não confiável, serializa a mensagem em JSON escapando `< > &` dentro de `<ticket>`, limita entrada/saída, aplica timeout de `10 s` na chamada ao Gemini e mapeia falhas para `502`/`504` sem vazar detalhes internos.
+- **SQL Injection / CSRF:** consultas usam Drizzle com parâmetros vinculados; API stateless sem cookies (CSRF não aplicável no desenho atual).
 
 ## Banco de dados (SQLite + Drizzle)
 
@@ -98,7 +111,7 @@ curl -X POST http://localhost:3000/tickets/add \
   -d '{"text": "Meu computador não liga", "userId": "<userId>"}'
 ```
 
-Status possíveis do chamado: `PENDENTE`, `EM ANDAMENTO`, `FINALIZADO`. O tipo de fila é derivado apenas do `score` (`>= 51` → `HUMANO`, `< 51` → `IA`) e gravado na coluna `queue` (com `CHECK` no banco aceitando apenas `HUMANO` ou `IA`).
+Status possíveis do chamado: `PENDENTE`, `EM ANDAMENTO`, `FINALIZADO`. O tipo de fila é derivado apenas do `score` (`>= 51` → `HUMANO`, `< 51` → `IA`) e gravado na coluna `queue` (com `CHECK` no banco aceitando apenas `HUMANO` ou `IA`). Se a triagem com IA falhar, a rota retorna `502 { "error": "Triage service unavailable" }` (ou `504 { "error": "Triage service timed out" }` em timeout) sem criar o chamado.
 
 `GET /queues/:type/tickets` — lista os chamados de uma fila (`HUMANO` ou `IA`), ordenados por `score DESC` e `created_at ASC`:
 
@@ -132,6 +145,19 @@ curl -X POST http://localhost:3000/tickets/<ticketId>/finish \
   -H "Content-Type: application/json" \
   -d '{"userId": "<userId>"}'
 ```
+
+### Erros comuns de validação e limites
+
+| Situação | Resposta |
+| --- | --- |
+| Body inválido (tamanho, tipo, UUID, chars de controle) | `400 { "error": "Invalid request body", "details": ... }` |
+| `:id` inválido (não UUID) | `400 { "error": "Invalid request params", "details": ... }` |
+| Body JSON acima de 16 KB | `413 { "error": "Payload too large" }` |
+| JSON malformado | `400 { "error": "Invalid request" }` |
+| Content-Type não suportado | `415 { "error": "Unsupported media type" }` |
+| Rate limit excedido (global 100/min ou 20/min em `/user` e `/tickets/add`) | `429 { "error": "Too Many Requests" }` |
+| `update` com quebra de linha ou `updates` acima de 20.000 caracteres | `400` / `409 { "error": "Ticket updates limit reached" }` |
+| Rota inexistente | `404 { "error": "Not Found" }` |
 
 ## IA (Vercel AI SDK + Google Gemini)
 
@@ -181,18 +207,23 @@ O arquivo `api.http` na raiz do projeto contém requisições prontas para testa
 ```text
 ├── api.http                # requisições manuais para testar os endpoints
 ├── spec.md                 # especificação do projeto
+├── SECURITY.md             # checkup de segurança (OWASP), achados e correções
 ├── drizzle.config.ts       # configuração do drizzle-kit
 ├── drizzle/                # migrations geradas
 ├── data/                   # banco SQLite local (ignorado no git)
 ├── src/
-│   ├── app.ts              # cria a instância Fastify e registra as rotas
-│   ├── server.ts           # sobe o servidor
+│   ├── app.ts              # cria a instância Fastify, helmet, rate limit e erros
+│   ├── server.ts           # sobe o servidor com HOST/PORT validados
 │   ├── ai/
 │   │   ├── client.ts       # provider Google Gemini + modelo (Vercel AI SDK)
-│   │   └── triage-agent.ts # agente de triagem (generateText + Output.object)
+│   │   └── triage-agent.ts # agente de triagem blindado contra prompt injection
 │   ├── db/
 │   │   ├── client.ts       # conexão SQLite + Drizzle
 │   │   └── schema.ts       # schema das tabelas
+│   ├── security/
+│   │   ├── config.ts       # validação de HOST/PORT
+│   │   ├── policies.ts     # limites e constantes de segurança
+│   │   └── validation.ts   # schemas Zod de entrada
 │   └── routes/
 │       ├── tickets.ts      # /tickets, filas, claim, updates e finish
 │       └── users.ts        # /user e /user/:id/tickets
@@ -200,6 +231,7 @@ O arquivo `api.http` na raiz do projeto contém requisições prontas para testa
 │   ├── ai/                 # testes do client e do agente de triagem
 │   ├── db/                 # testes de schema/migrations (tickets, usuários e handlers)
 │   ├── routes/             # testes da rota POST /tickets/add
+│   ├── security/           # testes de headers, limites, XSS, SQLi, prompt etc.
 │   ├── queues.test.ts      # testes das filas
 │   ├── tickets-handling.test.ts # testes de claim, updates e finish
 │   ├── tickets.test.ts     # testes do GET /tickets
@@ -210,7 +242,7 @@ O arquivo `api.http` na raiz do projeto contém requisições prontas para testa
 
 ## Próximos passos (sugestão)
 
-- Autenticação/autorização real (hoje o `userId` é informado no body)
+- Autenticação/autorização real (hoje o `userId` é informado no body; ver `SECURITY.md` — SEC-01)
 - Reabertura de chamados e histórico/troca de atendente
 - Mecanismo de worker/claim para a fila `IA`
 - Remover a tabela de exemplo `example_items`

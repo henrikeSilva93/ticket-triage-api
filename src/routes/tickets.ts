@@ -1,7 +1,11 @@
 import { asc, desc, eq, sql } from "drizzle-orm";
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
-import { getTicketQueue, triageTicket } from "../ai/triage-agent.js";
+import {
+  getTicketQueue,
+  triageTicket,
+  type TicketTriage,
+} from "../ai/triage-agent.js";
 import { db } from "../db/client.js";
 import {
   QUEUE_TYPES,
@@ -9,27 +13,38 @@ import {
   tickets,
   users,
 } from "../db/schema.js";
-
-const addTicketBodySchema = z.object({
-  text: z.string().trim().min(3, "text é obrigatório"),
-  userId: z.string().trim().min(1, "userId é obrigatório"),
-});
-
-const userIdBodySchema = z.object({
-  userId: z.string().trim().min(1, "userId é obrigatório"),
-});
-
-const updateBodySchema = z.object({
-  userId: z.string().trim().min(1, "userId é obrigatório"),
-  update: z.string().trim().min(1, "update é obrigatório"),
-});
+import {
+  DEFAULT_AI_RATE_LIMIT_MAX,
+  DEFAULT_RATE_LIMIT_TIME_WINDOW,
+  MAX_TICKET_UPDATES_LENGTH,
+} from "../security/policies.js";
+import {
+  addTicketBodySchema,
+  entityIdParamsSchema,
+  updateBodySchema,
+  userIdBodySchema,
+} from "../security/validation.js";
 
 const queueTypeSchema = z.enum(QUEUE_TYPES);
 
 type RequestResponse = {
-  status: string,
-  text:  string
+  status: string;
+  text: string;
 };
+
+function isTimeoutError(error: unknown, depth = 0): boolean {
+  if (depth > 5 || typeof error !== "object" || error === null) {
+    return false;
+  }
+
+  const { name, cause } = error as { name?: unknown; cause?: unknown };
+
+  if (name === "TimeoutError" || name === "AbortError") {
+    return true;
+  }
+
+  return isTimeoutError(cause, depth + 1);
+}
 
 export const ticketsRoutes: FastifyPluginAsync = async (app) => {
   app.get("/tickets", async (_request, reply) => {
@@ -60,45 +75,68 @@ export const ticketsRoutes: FastifyPluginAsync = async (app) => {
     return reply.send(queueTickets);
   });
 
-  app.post("/tickets/add", async (request, reply) => {
-    const parsed = addTicketBodySchema.safeParse(request.body);
+  app.post(
+    "/tickets/add",
+    {
+      config: {
+        rateLimit: {
+          max: DEFAULT_AI_RATE_LIMIT_MAX,
+          timeWindow: DEFAULT_RATE_LIMIT_TIME_WINDOW,
+        },
+      },
+    },
+    async (request, reply) => {
+      const parsed = addTicketBodySchema.safeParse(request.body);
 
-    if (!parsed.success) {
-      return reply.status(400).send({
-        error: "Invalid request body",
-        details: parsed.error.flatten(),
-      });
-    }
+      if (!parsed.success) {
+        return reply.status(400).send({
+          error: "Invalid request body",
+          details: parsed.error.flatten(),
+        });
+      }
 
-    const user = db
-      .select()
-      .from(users)
-      .where(eq(users.id, parsed.data.userId))
-      .get();
+      const user = db
+        .select()
+        .from(users)
+        .where(eq(users.id, parsed.data.userId))
+        .get();
 
-    if (!user) {
-      return reply.status(404).send({ error: "User not found" });
-    }
+      if (!user) {
+        return reply.status(404).send({ error: "User not found" });
+      }
 
-    const triage = await triageTicket(parsed.data.text);
+      let triage: TicketTriage;
 
-    db.insert(tickets)
-      .values({
-        message: parsed.data.text,
-        status: "PENDENTE",
-        score: triage.score,
-        queue: getTicketQueue(triage.score),
-        userId: parsed.data.userId,
-      })
-      .run();
+      try {
+        triage = await triageTicket(parsed.data.text);
+      } catch (error) {
+        if (isTimeoutError(error)) {
+          request.log.warn({ err: error }, "Tempo esgotado na triagem com IA");
+          return reply.status(504).send({ error: "Triage service timed out" });
+        }
 
-    const response: RequestResponse = {
-      status: "CRIADO",
-      text: "Chamado criado com sucesso",
-    };
+        request.log.error({ err: error }, "Falha na triagem com IA");
+        return reply.status(502).send({ error: "Triage service unavailable" });
+      }
 
-    return reply.status(201).send(response);
-  });
+      db.insert(tickets)
+        .values({
+          message: parsed.data.text,
+          status: "PENDENTE",
+          score: triage.score,
+          queue: getTicketQueue(triage.score),
+          userId: parsed.data.userId,
+        })
+        .run();
+
+      const response: RequestResponse = {
+        status: "CRIADO",
+        text: "Chamado criado com sucesso",
+      };
+
+      return reply.status(201).send(response);
+    },
+  );
 
   app.post("/tickets/:id/claim", async (request, reply) => {
     const parsed = userIdBodySchema.safeParse(request.body);
@@ -110,8 +148,16 @@ export const ticketsRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    const { id } = request.params as { id: string };
+    const parsedParams = entityIdParamsSchema.safeParse(request.params);
 
+    if (!parsedParams.success) {
+      return reply.status(400).send({
+        error: "Invalid request params",
+        details: parsedParams.error.flatten(),
+      });
+    }
+
+    const { id } = parsedParams.data;
     const ticket = db.select().from(tickets).where(eq(tickets.id, id)).get();
 
     if (!ticket) {
@@ -182,8 +228,16 @@ export const ticketsRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    const { id } = request.params as { id: string };
+    const parsedParams = entityIdParamsSchema.safeParse(request.params);
 
+    if (!parsedParams.success) {
+      return reply.status(400).send({
+        error: "Invalid request params",
+        details: parsedParams.error.flatten(),
+      });
+    }
+
+    const { id } = parsedParams.data;
     const ticket = db.select().from(tickets).where(eq(tickets.id, id)).get();
 
     if (!ticket) {
@@ -215,6 +269,10 @@ export const ticketsRoutes: FastifyPluginAsync = async (app) => {
         ? parsed.data.update
         : `${handler.updates}\n${parsed.data.update}`;
 
+    if (updates.length > MAX_TICKET_UPDATES_LENGTH) {
+      return reply.status(409).send({ error: "Ticket updates limit reached" });
+    }
+
     const updatedHandler = db
       .update(ticketHandlers)
       .set({
@@ -238,8 +296,16 @@ export const ticketsRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    const { id } = request.params as { id: string };
+    const parsedParams = entityIdParamsSchema.safeParse(request.params);
 
+    if (!parsedParams.success) {
+      return reply.status(400).send({
+        error: "Invalid request params",
+        details: parsedParams.error.flatten(),
+      });
+    }
+
+    const { id } = parsedParams.data;
     const ticket = db.select().from(tickets).where(eq(tickets.id, id)).get();
 
     if (!ticket) {

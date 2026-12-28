@@ -1,13 +1,15 @@
 import { desc, eq, or } from "drizzle-orm";
 import type { FastifyPluginAsync } from "fastify";
-import { z } from "zod";
 import { db } from "../db/client.js";
 import { ticketHandlers, tickets, users } from "../db/schema.js";
-
-const userBodySchema = z.object({
-  name: z.string().trim().min(2, "name é obrigatório"),
-  email: z.string().trim().email("email inválido"),
-});
+import {
+  createUserBodySchema,
+  entityIdParamsSchema,
+} from "../security/validation.js";
+import {
+  DEFAULT_RATE_LIMIT_TIME_WINDOW,
+  DEFAULT_USER_CREATE_RATE_LIMIT_MAX,
+} from "../security/policies.js";
 
 function isUniqueEmailViolation(error: unknown): boolean {
   if (typeof error !== "object" || error === null) {
@@ -24,44 +26,55 @@ function isUniqueEmailViolation(error: unknown): boolean {
 }
 
 export const usersRoutes: FastifyPluginAsync = async (app) => {
-  app.post("/user", async (request, reply) => {
-    const parsed = userBodySchema.safeParse(request.body);
+  app.post(
+    "/user",
+    {
+      config: {
+        rateLimit: {
+          max: DEFAULT_USER_CREATE_RATE_LIMIT_MAX,
+          timeWindow: DEFAULT_RATE_LIMIT_TIME_WINDOW,
+        },
+      },
+    },
+    async (request, reply) => {
+      const parsed = createUserBodySchema.safeParse(request.body);
 
-    if (!parsed.success) {
-      return reply.status(400).send({
-        error: "Invalid request body",
-        details: parsed.error.flatten(),
-      });
-    }
+      if (!parsed.success) {
+        return reply.status(400).send({
+          error: "Invalid request body",
+          details: parsed.error.flatten(),
+        });
+      }
 
-    const { name, email } = parsed.data;
+      const { name, email } = parsed.data;
 
-    const existingUser = db
-      .select()
-      .from(users)
-      .where(eq(users.email, email))
-      .get();
-
-    if (existingUser) {
-      return reply.status(409).send({ error: "Email already in use" });
-    }
-
-    try {
-      const createdUser = db
-        .insert(users)
-        .values({ name, email })
-        .returning()
+      const existingUser = db
+        .select()
+        .from(users)
+        .where(eq(users.email, email))
         .get();
 
-      return reply.status(201).send(createdUser);
-    } catch (error) {
-      if (isUniqueEmailViolation(error)) {
+      if (existingUser) {
         return reply.status(409).send({ error: "Email already in use" });
       }
 
-      throw error;
-    }
-  });
+      try {
+        const createdUser = db
+          .insert(users)
+          .values({ name, email })
+          .returning()
+          .get();
+
+        return reply.status(201).send(createdUser);
+      } catch (error) {
+        if (isUniqueEmailViolation(error)) {
+          return reply.status(409).send({ error: "Email already in use" });
+        }
+
+        throw error;
+      }
+    },
+  );
 
   app.get("/user", async (_request, reply) => {
     const allUsers = db.select().from(users).all();
@@ -70,12 +83,16 @@ export const usersRoutes: FastifyPluginAsync = async (app) => {
   });
 
   app.get("/user/:id", async (request, reply) => {
-    const { id } = request.params as { id?: string };
+    const parsedParams = entityIdParamsSchema.safeParse(request.params);
 
-    if (!id) {
-      return reply.status(404).send({ error: "User not found" });
+    if (!parsedParams.success) {
+      return reply.status(400).send({
+        error: "Invalid request params",
+        details: parsedParams.error.flatten(),
+      });
     }
 
+    const { id } = parsedParams.data;
     const user = db.select().from(users).where(eq(users.id, id)).get();
 
     if (!user) {
@@ -86,12 +103,16 @@ export const usersRoutes: FastifyPluginAsync = async (app) => {
   });
 
   app.get("/user/:id/tickets", async (request, reply) => {
-    const { id } = request.params as { id?: string };
+    const parsedParams = entityIdParamsSchema.safeParse(request.params);
 
-    if (!id) {
-      return reply.status(404).send({ error: "User not found" });
+    if (!parsedParams.success) {
+      return reply.status(400).send({
+        error: "Invalid request params",
+        details: parsedParams.error.flatten(),
+      });
     }
 
+    const { id } = parsedParams.data;
     const user = db.select().from(users).where(eq(users.id, id)).get();
 
     if (!user) {

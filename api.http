@@ -93,3 +93,21 @@ Content-Type: application/json
 {
   "userId": "{{userId}}"
 }
+
+### ID inválido (não UUID) deve retornar 400 Invalid request params
+GET {{baseUrl}}/user/id-invalido
+
+### Update com quebra de linha deve retornar 400 (update deve ser uma única linha)
+PATCH {{baseUrl}}/tickets/{{ticketId}}/updates
+Content-Type: application/json
+
+{
+  "userId": "{{userId}}",
+  "update": "linha 1\nlinha 2"
+}
+
+# Limites de segurança (ver SECURITY.md):
+# - Body JSON máximo de 16 KB -> 413 Payload too large.
+# - Rate limit: 100 req/min por IP no geral e 20 req/min em POST /user e POST /tickets/add -> 429 Too Many Requests.
+# - IDs (userId e :id) devem ser UUID; textos/limites são validados pelo Zod -> 400 Invalid request body/params.
+# - Falha/timeout na triagem com IA -> 502 Triage service unavailable / 504 Triage service timed out.

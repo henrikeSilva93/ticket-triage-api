@@ -1,4 +1,5 @@
 import { buildApp } from "./app.js";
+import { parsePort, resolveHost } from "./security/config.js";
 
 try {
   process.loadEnvFile();
@@ -6,11 +7,12 @@ try {
   // .env é opcional
 }
 
-const port = Number(process.env.PORT ?? 3000);
+const port = parsePort(process.env.PORT);
+const host = resolveHost(process.env.HOST);
 const app = buildApp({ logger: true });
 
 try {
-  await app.listen({ port, host: "0.0.0.0" });
+  await app.listen({ port, host });
 } catch (error) {
   app.log.error(error);
   process.exit(1);

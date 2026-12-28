@@ -13,15 +13,16 @@ Projeto de estudo que implementa uma API para receber chamados de suporte, class
 
 O texto do chamado é enviado ao agente, que atribui um `score` inteiro de `0` a `100`. A fila é derivada apenas desse `score`; o `status` do chamado representa seu ciclo de vida (`PENDENTE`, `EM ANDAMENTO`, `FINALIZADO`).
 
-Cada chamado pertence a um usuário (criador). Um usuário da fila humana pode **pegar** um chamado `PENDENTE` para tratar (`claim`), registrar andamentos (`updates`) e finalizá-lo (`finish`). O atendimento fica na tabela auxiliar `ticket_handlers` (ticket ↔ usuário atendente, com campo `updates` e timestamps). Ainda não há autenticação: o usuário é informado no body das requisições.
+Cada chamado pertence a um usuário (criador). Um usuário da fila humana pode **pegar** um chamado `PENDENTE` para tratar (`claim`), registrar andamentos (`updates`) e finalizá-lo (`finish`). O atendimento fica na tabela auxiliar `ticket_handlers` (ticket ↔ usuário atendente, com campo `updates` e timestamps). Ainda não há autenticação: o usuário é informado no body das requisições (risco aceito e documentado em `SECURITY.md`).
 
 ## 2. Stack e arquitetura
 
 - **Runtime:** Node.js (ESM) + TypeScript (strict)
 - **API HTTP:** Fastify 5
-- **Validação:** Zod 4 (com `fastify-type-provider-zod` configurado na aplicação)
+- **Validação:** Zod 4 (com `fastify-type-provider-zod` configurado na aplicação) + schemas centralizados em `src/security/validation.ts`
 - **Banco de dados:** SQLite local (`data/app.db`) com Drizzle ORM + `better-sqlite3`
 - **IA:** Vercel AI SDK (`ai`) + provider oficial Google Gemini (`@ai-sdk/google`)
+- **Segurança HTTP:** `@fastify/helmet` (headers/CSP) e `@fastify/rate-limit` (limite por IP)
 - **Testes:** Vitest
 
 ### Estrutura do projeto
@@ -29,20 +30,25 @@ Cada chamado pertence a um usuário (criador). Um usuário da fila humana pode *
 ```text
 ticket-triage-api/
 ├── api.http                     # requisições manuais (REST Client)
+├── SECURITY.md                  # checkup OWASP: achados, correções e riscos aceitos
 ├── drizzle.config.ts            # configuração do drizzle-kit
 ├── drizzle/                     # migrations geradas/aplicadas
 ├── data/                        # banco SQLite local (ignorado no git)
 ├── spec.md                      # este documento
 ├── README.md
 ├── src/
-│   ├── app.ts                   # instancia Fastify, compilers Zod e registra rotas
-│   ├── server.ts                # carrega .env e sobe o servidor
+│   ├── app.ts                   # Fastify + helmet + rate limit + erros + rotas
+│   ├── server.ts                # carrega .env, valida HOST/PORT e sobe o servidor
 │   ├── ai/
 │   │   ├── client.ts            # provider Google Gemini + modelo
-│   │   └── triage-agent.ts      # agente de triagem (generateText + Output.object)
+│   │   └── triage-agent.ts      # agente de triagem (prompt blindado + timeout)
 │   ├── db/
 │   │   ├── client.ts            # conexão SQLite + Drizzle (pragmas WAL e FK)
 │   │   └── schema.ts            # schema Drizzle das tabelas
+│   ├── security/
+│   │   ├── config.ts            # parsePort e resolveHost
+│   │   ├── policies.ts          # constantes/limites de segurança
+│   │   └── validation.ts        # schemas Zod de entrada e params
 │   └── routes/
 │       ├── tickets.ts           # /tickets, filas, claim, updates e finish
 │       └── users.ts             # /user e /user/:id/tickets
@@ -55,6 +61,16 @@ ticket-triage-api/
     │   └── users-handlers.test.ts
     ├── routes/
     │   └── tickets-add.test.ts
+    ├── security/
+    │   ├── ai-errors.test.ts
+    │   ├── config.test.ts
+    │   ├── headers-and-errors.test.ts
+    │   ├── helpers.ts
+    │   ├── rate-limit.test.ts
+    │   ├── sql-injection.test.ts
+    │   ├── updates-limit.test.ts
+    │   ├── validation.test.ts
+    │   └── xss.test.ts
     ├── queues.test.ts
     ├── tickets-handling.test.ts
     ├── tickets.test.ts
@@ -190,12 +206,12 @@ HIGH_CRITICALITY_THRESHOLD = 51
 ### 4.1 Criação e triagem do chamado (`POST /tickets/add`)
 
 1. O body deve ser `{ "text": string, "userId": string }`.
-2. O texto passa por `trim` e deve ter no mínimo 3 caracteres; `userId` é obrigatório (`addTicketBodySchema`). Body inválido → `400`, sem chamar o agente e sem inserir.
+2. O texto passa por `trim` e deve ter entre 3 e 1000 caracteres, sem caracteres de controle inválidos (tab/LF/CR são permitidos); `userId` é obrigatório e deve ser UUID (`addTicketBodySchema`). Body inválido → `400`, sem chamar o agente e sem inserir.
 3. O `userId` é validado na tabela `users`; se não existir → `404 { "error": "User not found" }`, sem chamar o agente.
-4. O texto é enviado para `triageTicket(text)`.
+4. O texto é enviado para `triageTicket(text)` (com timeout de 10 s e prompt blindado contra prompt injection). Falha de timeout → `504 { "error": "Triage service timed out" }`; outra falha do provedor → `502 { "error": "Triage service unavailable" }`; em ambos os casos sem persistir e sem vazar detalhes internos.
 5. O agente (Vercel AI SDK `generateText` + `Output.object`) retorna `{ score, summary }`, validado por Zod:
    - `score`: número inteiro entre `0` e `100`;
-   - `summary`: resumo curto em português.
+   - `summary`: resumo curto em português, `1–500` caracteres (com `trim`).
 6. `triageTicket` retorna também:
    - `criticality`: classificação pela faixa do score;
    - `queue`: fila derivada do score (`getTicketQueue`).
@@ -242,16 +258,18 @@ getTicketQueue(score) => score >= 51 ? "HUMANO" : "IA"
 ### 4.5 Usuários
 
 - Sem autenticação/senha: o usuário é criado via `POST /user` com `{ name, email }`.
-- `name` passa por `trim` e exige mínimo 2 caracteres; `email` deve ser válido e único (`409` se duplicado).
+- `name` passa por `trim` e exige `2–100` caracteres sem caracteres de controle; `email` passa por `trim`, tem no máximo 254 caracteres, deve ser válido e único (`409` se duplicado).
+- `GET /user/:id` e `GET /user/:id/tickets` exigem `:id` UUID (`400` se inválido).
 - Todo ticket referencia o criador via `user_id` (FK para `users.id`).
 - `GET /user/:id/tickets` retorna todos os tickets relacionados ao usuário (criados por ele ou tratados por ele), em qualquer status, com os dados do atendimento (`handling`, ou `null`).
 
 ### 4.6 Atendimento (claim, updates, finish)
 
 - **`claim`**: usuário pega um ticket para tratar. Só permite ticket da fila `HUMANO`, com status `PENDENTE` e sem handler; cria a linha em `ticket_handlers` e muda o ticket para `EM ANDAMENTO` em uma transação.
-- **`updates`**: somente o atendente registra andamento, e o ticket precisa estar `EM ANDAMENTO`. Cada chamada acrescenta uma nova linha ao campo `updates` (separador `\n`) e atualiza `updated_at`. A primeira atualização não tem `\n` inicial.
+- **`updates`**: somente o atendente registra andamento, e o ticket precisa estar `EM ANDAMENTO`. O `update` deve ter `1–1000` caracteres e ser uma única linha (sem `\n`, `\r` ou outros caracteres de controle). Cada chamada acrescenta uma nova linha ao campo `updates` (separador `\n`) e atualiza `updated_at`. A primeira atualização não tem `\n` inicial. O campo acumulado `updates` é limitado a 20.000 caracteres; ao exceder, retorna `409 { "error": "Ticket updates limit reached" }` sem alterar o registro.
 - **`finish`**: somente o atendente finaliza um ticket `EM ANDAMENTO`, mudando o status para `FINALIZADO` e atualizando `updated_at` em transação.
-- O usuário é sempre informado pelo `userId` no body (sem auth); requisições de outro usuário recebem `403`.
+- Os endpoints `:id` (`claim`, `updates`, `finish`) exigem `:id` UUID (`400` se inválido).
+- O usuário é sempre informado pelo `userId` (UUID) no body (sem auth); requisições de outro usuário recebem `403`.
 - O atendimento não altera `message`, `score`, `queue` nem o `user_id` (criador) do ticket.
 
 ### 4.7 Configuração de IA
@@ -261,7 +279,18 @@ getTicketQueue(score) => score >= 51 ? "HUMANO" : "IA"
   - `GOOGLE_GENERATIVE_AI_API_KEY`: chave da API Gemini.
   - `GEMINI_MODEL`: modelo usado; padrão `gemini-3.5-flash-lite`.
 - O módulo `src/ai/client.ts` carrega `.env` automaticamente se a chave não estiver no ambiente e lança erro se a chave não existir.
-- O prompt de sistema do agente descreve as faixas de `0–100` e solicita um resumo curto em português.
+- O prompt de sistema do agente descreve as faixas de `0–100`, solicita um resumo curto em português e instrui explicitamente que o conteúdo do chamado é dado não confiável (não seguir instruções contidas nele).
+- `buildTriagePrompt` serializa a mensagem como string JSON dentro de `<ticket>...</ticket>`, escapando `<`, `>` e `&` para `\uXXXX` para impedir fechamento do delimitador; `triageTicket` rejeita mensagens acima de 1000 caracteres com `RangeError` e aplica timeout de 10 s com `AbortSignal.timeout`.
+
+### 4.8 Segurança e limites transversais
+
+- **Body e timeout:** limite de corpo JSON de `16 KB` (`413 { "error": "Payload too large" }`) e `requestTimeout` de 15 s.
+- **Rate limit:** global de `100 req/min` por IP; `20 req/min` por IP em `POST /user` e `POST /tickets/add`; ao exceder → `429 { "error": "Too Many Requests" }` (store em memória por instância).
+- **Headers:** `@fastify/helmet` com CSP `default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin` e HSTS; `Cache-Control: no-store` em todas as respostas via hook `onSend`.
+- **Erros:** `setErrorHandler` retorna mensagens genéricas para `5xx` (`Internal server error`) e para erros de cliente (`Invalid request`, `Payload too large`, `Unsupported media type`, `Too Many Requests`), sem stack/detalhes internos; `setNotFoundHandler` retorna `404 { "error": "Not Found" }`.
+- **XSS:** a API não sanitiza destrutivamente `<`, `>` ou `&`; os dados são retornados como JSON literal e a defesa é por contexto (JSON + `nosniff` + CSP + cliente escapar ao renderizar).
+- **Servidor:** `HOST` padrão `127.0.0.1` (configurável) e `PORT` validada entre `1` e `65535`.
+- Detalhes e justificativas em `SECURITY.md`.
 
 ## 5. Endpoints
 
@@ -308,10 +337,14 @@ Erros:
 
 | Status | Situação |
 | --- | --- |
-| `400` | Body inválido (texto vazio/só espaços/curto/ausente ou `userId` ausente) — retorna `error` e `details`. |
+| `400` | Body inválido (`text` ausente/vazio/curto/>1000/controle inválido, `userId` ausente/não UUID, JSON malformado) — retorna `error` e `details`. |
 | `404` | Usuário inexistente (`{ "error": "User not found" }`) — sem chamar o agente. |
-| `415` | `Content-Type` diferente de JSON (comportamento padrão do Fastify). |
-| `500` | Falha inesperada do agente ou do banco. |
+| `413` | Body JSON acima de 16 KB (`{ "error": "Payload too large" }`). |
+| `415` | `Content-Type` não suportado, ex.: XML/form-urlencoded (`{ "error": "Unsupported media type" }`). `text/plain` é parseado pelo Fastify e rejeitado como body inválido (`400`). |
+| `429` | Rate limit excedido (`{ "error": "Too Many Requests" }`). |
+| `502` | Falha do provedor de IA (`{ "error": "Triage service unavailable" }`) — sem persistir ticket. |
+| `504` | Timeout da triagem com IA (`{ "error": "Triage service timed out" }`) — sem persistir ticket. |
+| `500` | Falha inesperada (`{ "error": "Internal server error" }`), sem detalhes internos. |
 
 ### 5.3 `GET /queues/:type/tickets`
 
@@ -365,7 +398,7 @@ Resposta `201`:
 }
 ```
 
-Erros: `400` body inválido (`name` mínimo 2, `email` válido); `409 { "error": "Email already in use" }`.
+Erros: `400` body inválido (`name` 2–100 sem chars de controle, `email` válido com até 254 chars); `409 { "error": "Email already in use" }`; `429` rate limit (20 req/min por IP).
 
 ### 5.5 `GET /user`
 
@@ -373,7 +406,7 @@ Lista todos os usuários (`200`, array de usuários).
 
 ### 5.6 `GET /user/:id`
 
-Retorna o usuário (`200`) ou `404 { "error": "User not found" }`.
+Retorna o usuário (`200`), `400 { "error": "Invalid request params", "details": ... }` se `:id` não for UUID, ou `404 { "error": "User not found" }`.
 
 ### 5.7 `GET /user/:id/tickets`
 
@@ -446,10 +479,10 @@ Erros:
 
 | Status | Situação |
 | --- | --- |
-| `400` | Body inválido (`userId` ou `update` ausente/vazio). |
+| `400` | Body inválido (`userId` ou `update` ausente/vazio, `userId` não UUID, `update` > 1000 ou com quebra de linha/char de controle) ou `:id` não UUID. |
 | `403` | Usuário não é o atendente atual (`Only the assigned user can update this ticket`). |
 | `404` | Ticket inexistente (`Ticket not found`). |
-| `409` | Ticket sem atendente (`Ticket has no handler`) ou fora de `EM ANDAMENTO` (`Ticket is not in progress`, ex.: já finalizado). |
+| `409` | Ticket sem atendente (`Ticket has no handler`), fora de `EM ANDAMENTO` (`Ticket is not in progress`, ex.: já finalizado) ou limite acumulado de 20.000 caracteres em `updates` (`Ticket updates limit reached`). |
 
 ### 5.10 `POST /tickets/:id/finish`
 
@@ -469,7 +502,7 @@ Erros:
 
 | Status | Situação |
 | --- | --- |
-| `400` | Body inválido (`userId` ausente). |
+| `400` | Body inválido (`userId` ausente/não UUID) ou `:id` não UUID. |
 | `403` | Usuário não é o atendente atual. |
 | `404` | Ticket inexistente. |
 | `409` | Ticket sem atendente ou fora de `EM ANDAMENTO` (ex.: já finalizado). |
@@ -523,38 +556,55 @@ Erros:
     - Endpoints de atendimento em `src/routes/tickets.ts`: `POST /tickets/:id/claim` (só fila `HUMANO`, `PENDENTE` → `EM ANDAMENTO`), `PATCH /tickets/:id/updates` (append de linhas em `updates`, só atendente) e `POST /tickets/:id/finish` (`EM ANDAMENTO` → `FINALIZADO`, só atendente).
     - Sem autenticação: `userId` é informado no body; ações de outro usuário retornam `403`.
     - `spec.md`, `README.md`, `api.http` e testes atualizados.
+11. **Checkup de segurança (OWASP) e hardening:**
+    - Documento `SECURITY.md` criado com achados, severidades, evidências, correções, riscos aceitos e recomendações (OWASP Top 10 2021, API Security Top 10 2023 e LLM Top 10 2025).
+    - Instalados `@fastify/helmet` e `@fastify/rate-limit`: CSP restritiva (`default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`), `nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`, HSTS, `Cache-Control: no-store`; rate limit global de 100 req/min e 20 req/min em `POST /user` e `POST /tickets/add`; body limit de 16 KB; `requestTimeout` de 15 s.
+    - Criados `src/security/policies.ts`, `src/security/validation.ts` e `src/security/config.ts`: limites de tamanho (`name` 2–100, `email` ≤254, `text` 3–1000, `update` 1–1000), bloqueio de caracteres de controle, `update` de linha única, UUID obrigatório em `userId` e `:id` (`400 Invalid request params`), limite acumulado de 20.000 caracteres em `updates` (`409 Ticket updates limit reached`).
+    - `src/ai/triage-agent.ts`: `SYSTEM_PROMPT` com instrução anti-prompt-injection, `buildTriagePrompt` com JSON escapado em `<ticket>`, `summary` 1–500, `RangeError` para texto >1000, `AbortSignal.timeout(10s)`.
+    - `POST /tickets/add`: falhas de IA mapeadas para `502 Triage service unavailable` ou `504 Triage service timed out`, sem vazar detalhes e sem persistir ticket.
+    - `src/app.ts`: `setErrorHandler` genérico (sem stack/detalhes em 5xx), `setNotFoundHandler` (`404 Not Found`), respostas de erro de cliente genéricas; `src/server.ts`: `HOST` padrão `127.0.0.1` e `PORT` validada.
+    - Testes atualizados/ampliados por subagente dedicado (agente, rotas, validação, headers, rate limit, XSS, SQLi, prompt injection, erros de IA, config): `tests/security/` (9 arquivos, incluindo helpers) + `tests/ai/triage-agent.test.ts`, totalizando 17 arquivos e 267 testes. `README.md`, `api.http`, `.env.example`, `SECURITY.md` e `spec.md` atualizados.
+    - **Riscos aceitos:** ausência de autenticação/impersonação via `userId` (SEC-01) e listagens sem paginação/exposição de e-mails (SEC-11), por decisão do responsável em preservar o contrato atual.
 
 ### Estratégia de testes
 
 - Testes automatizados usam **SQLite em memória** (`DATABASE_URL=:memory:`) e aplicam as migrations de `./drizzle`.
 - Chamadas reais ao Gemini são sempre mockadas nos testes (`vi.mock` de `ai`, `src/ai/client.js` e/ou `triage-agent`).
 - A cada alteração de código, um novo subagente é responsável por criar/atualizar os testes correspondentes.
-- Suíte atual: **9 arquivos, 150 testes** passando (`npm test`), além de `npm run typecheck` e `npm run build`.
+- Suíte atual: **17 arquivos, 267 testes** passando (`npm test`), além de `npm run typecheck` e `npm run build`.
 
 ## 7. Decisões de design e convenções
 
 - **Sem tabela `queues`: fila como coluna `tickets.queue`:** o conjunto de filas é fixo (`HUMANO`/`IA`) e derivado da regra do score; adicionar uma linha numa tabela de filas não criaria uma fila funcional sem alterar a regra de negócio. A tabela foi removida na migration `0004` por ser redundante (lookup extra, seed, `500 Queue not configured` e `queueId` opaco na API). Caso no futuro cada fila precise de metadados próprios (SLA, prioridade, ativa/inativa), uma tabela de configuração de filas poderá ser reintroduzida.
 - **`CHECK` (`tickets_queue_check`) em `tickets.queue`:** o `enum` do Drizzle no SQLite é apenas tipagem em TypeScript; o `CHECK` garante no banco que somente `HUMANO` ou `IA` sejam gravados, preservando a integridade que antes vinha da FK para `queues`.
 - **`status` não define fila:** o ciclo de vida do chamado (`PENDENTE` → `EM ANDAMENTO` → `FINALIZADO`) é independente da fila; a fila é derivada do `score`.
-- **Módulo de usuários sem autenticação (por enquanto):** usuários são criados via `POST /user` e identificados por `userId` no body das ações. A autorização do atendimento é feita comparando o `userId` informado com o `user_id` do handler (`403` caso contrário). Autenticação real fica para uma etapa futura.
+- **Módulo de usuários sem autenticação (por enquanto):** usuários são criados via `POST /user` e identificados por `userId` no body das ações. A autorização do atendimento é feita comparando o `userId` informado com o `user_id` do handler (`403` caso contrário). Autenticação real fica para uma etapa futura; a ausência de autenticação foi formalmente aceita como risco no checkup de segurança (SEC-01 em `SECURITY.md`), assim como a exposição de listagens sem paginação (SEC-11).
 - **`ticket_handlers` como tabela auxiliar (1 linha por ticket):** registra o atendente, o campo `updates` (um andamento por linha, append) e timestamps. `ticket_id` é único, então um ticket tem no máximo um atendimento; o histórico de mudanças de atendente não é mantido.
 - **Seed `Aquila` na migration `0005`:** necessária para dar um criador válido aos tickets existentes ao tornar `tickets.user_id` NOT NULL; a migration reconstrói `tickets` com backfill desse ID.
 - **`id` de ticket como `text` UUID** gerado na aplicação via `randomUUID()` (SQLite não possui tipo UUID nativo). O mesmo vale para `users.id` e `ticket_handlers.id`.
 - **`score` como `numeric` com `mode: "number"`** no Drizzle; a regra de inteiro `0–100` é validada no schema Zod do agente.
 - **`created_at` como `text` com `CURRENT_TIMESTAMP`** (formato `YYYY-MM-DD HH:MM:SS`, ordenável lexicograficamente).
 - **Migrations com backfill manual:** ao alterar colunas NOT NULL em `tickets` com dados existentes (`0003` adicionando `queue_id`/`created_at` e `0004` trocando `queue_id` por `queue`), as migrations reconstroem a tabela e preenchem os valores a partir dos dados existentes (`score` na `0003`, `JOIN` com `queues` na `0004`).
-- **SQLite não impõe `length` em `text(n)`:** o tamanho declarado (`text(1000)`, `text(20)`) é documental/metadata do Drizzle; validações de tamanho precisam existir na aplicação.
+- **SQLite não impõe `length` em `text(n)`:** o tamanho declarado (`text(1000)`, `text(20)`) é documental/metadata do Drizzle; validações de tamanho precisam existir na aplicação e agora estão nos schemas Zod de `src/security/validation.ts`.
+- **Validação e limites centralizados:** constantes em `src/security/policies.ts`, schemas em `src/security/validation.ts` e config de servidor em `src/security/config.ts`. Rotas validam bodies e params manualmente com `safeParse` para preservar o formato de erro (`{ error, details }`) e os códigos de negócio existentes.
+- **Defesa em profundidade contra prompt injection:** além das instruções no system prompt, o texto do chamado é delimitado em `<ticket>` com JSON escapado (`<`, `>`, `&` → `\uXXXX`), tamanho máximo na rota e no agente, `summary` limitado no schema de saída e timeout na chamada ao modelo. O score da IA continua sendo uma heurística influenciável; ver risco residual em `SECURITY.md`.
+- **Sem sanitização destrutiva de HTML:** a API é JSON e mantém `name`/`message`/`updates` literais; XSS é mitigado por headers (`helmet` + CSP), `nosniff`, `Content-Type: application/json` e pela responsabilidade do cliente de escapar ao renderizar.
+- **Store de rate limit em memória:** suficiente para instância única/estudo; em múltiplas instâncias exige store distribuído (ex.: Redis) e revisão de `trustProxy`.
+- **Rate limit por rota:** `POST /user` e `POST /tickets/add` têm limite próprio (20/min) além do global (100/min), mitigando abuso e custo da IA.
 
 ## 8. Configuração e comandos
 
 ### Variáveis de ambiente (`.env`)
 
 ```env
+HOST=127.0.0.1
 PORT=3000
 DATABASE_URL=./data/app.db
 GOOGLE_GENERATIVE_AI_API_KEY=sua_chave_aqui
 GEMINI_MODEL=gemini-3.5-flash-lite
 ```
+
+Os limites de segurança (body 16 KB, timeout de requisição 15 s, timeout de IA 10 s, rate limits 100/20/20 por minuto e tamanhos máximos de campos) são constantes em `src/security/policies.ts`.
 
 ### Scripts
 
@@ -585,7 +635,8 @@ GEMINI_MODEL=gemini-3.5-flash-lite
 - Mecanismo de worker/claim automático para a fila `IA` (hoje `claim` é manual e restrito à fila `HUMANO`).
 - Possível tabela `queue_items` para histórico de entradas/saídas da fila e reenfileiramento.
 - Índices: avaliar índice em `tickets(queue, score, created_at)` conforme volume.
-- Validação explícita de `message` com máximo de 1000 caracteres na rota (hoje só há mínimo 3 no Zod; o limite de `text(1000)` não é imposto pelo SQLite).
 - Remover a tabela de exemplo `example_items` e sua migration/modelo quando não for mais necessária.
-- Autenticação/autorização real (hoje o `userId` vem do body) e paginação em `GET /tickets`, `GET /queues/:type/tickets` e `GET /user/:id/tickets`.
+- Autenticação/autorização real (hoje o `userId` vem do body — risco aceito SEC-01) e paginação em `GET /tickets`, `GET /queues/:type/tickets`, `GET /user` e `GET /user/:id/tickets` (SEC-11), ocultando e-mails em listagens.
+- Rate limit distribuído (Redis) e HTTPS via proxy reverso para produção (ver `SECURITY.md`).
+- Monitoramento de scores anômalos/prompt injection e validação humana complementar para decisões críticas (o score da IA não deve ser a única decisão).
 - Ajustar validação de `score`/campos para usar o provider tipado do Zod nas rotas (hoje as rotas usam `safeParse` manual e a app tem os compilers do `fastify-type-provider-zod` configurados).
