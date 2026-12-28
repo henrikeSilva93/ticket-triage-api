@@ -1,0 +1,95 @@
+@baseUrl = http://localhost:3000
+@seedUserId = c0000000-0000-4000-8000-000000000001
+@userId = cole-o-id-do-usuario-aqui
+@ticketId = cole-o-id-do-ticket-aqui
+
+### Lista todos os chamados cadastrados
+GET {{baseUrl}}/tickets
+
+### Lista os chamados da fila humana (score >= 51), ordenados por score DESC e created_at ASC
+GET {{baseUrl}}/queues/HUMANO/tickets
+
+### Lista os chamados da fila de IA (score <= 50), ordenados por score DESC e created_at ASC
+GET {{baseUrl}}/queues/IA/tickets
+
+### Tipo de fila inválido deve retornar 400
+GET {{baseUrl}}/queues/OUTRO/tickets
+
+### Cria um usuário e retorna 201
+POST {{baseUrl}}/user
+Content-Type: application/json
+
+{
+  "name": "Maria",
+  "email": "maria@exemplo.com"
+}
+
+### Email duplicado deve retornar 409
+POST {{baseUrl}}/user
+Content-Type: application/json
+
+{
+  "name": "Outra Maria",
+  "email": "maria@exemplo.com"
+}
+
+### Lista todos os usuários (inclui o seed Aquila)
+GET {{baseUrl}}/user
+
+### Busca usuário por id
+GET {{baseUrl}}/user/{{seedUserId}}
+
+### Lista todos os tickets do usuário (criados ou tratados), com dados do atendimento
+GET {{baseUrl}}/user/{{seedUserId}}/tickets
+
+### Cria um chamado, tria com o agente e retorna 201 (exige userId existente)
+POST {{baseUrl}}/tickets/add
+Content-Type: application/json
+
+{
+  "text": "Meu computador não liga",
+  "userId": "{{seedUserId}}"
+}
+
+### Texto inválido deve retornar 400
+POST {{baseUrl}}/tickets/add
+Content-Type: application/json
+
+{
+  "text": "   ",
+  "userId": "{{seedUserId}}"
+}
+
+### Usuário inexistente deve retornar 404 (sem chamar o agente)
+POST {{baseUrl}}/tickets/add
+Content-Type: application/json
+
+{
+  "text": "Meu computador não liga",
+  "userId": "00000000-0000-0000-0000-000000000000"
+}
+
+### Usuário pega um ticket PENDENTE da fila HUMANO para tratar
+POST {{baseUrl}}/tickets/{{ticketId}}/claim
+Content-Type: application/json
+
+{
+  "userId": "{{userId}}"
+}
+
+### Atendente registra um andamento (acrescenta uma linha em updates)
+PATCH {{baseUrl}}/tickets/{{ticketId}}/updates
+Content-Type: application/json
+
+{
+  "userId": "{{userId}}",
+  "update": "Reiniciado o servidor e monitorando"
+}
+
+### Atendente finaliza o ticket
+POST {{baseUrl}}/tickets/{{ticketId}}/finish
+Content-Type: application/json
+
+{
+  "userId": "{{userId}}"
+}
