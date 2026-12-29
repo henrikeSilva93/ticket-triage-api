@@ -24,6 +24,7 @@ Cada chamado pertence a um usuário (criador). Um usuário da fila humana pode *
 - **IA:** Vercel AI SDK (`ai`) + provider oficial Google Gemini (`@ai-sdk/google`)
 - **Segurança HTTP:** `@fastify/helmet` (headers/CSP) e `@fastify/rate-limit` (limite por IP)
 - **Testes:** Vitest
+- **Arquitetura:** rotas HTTP finas (`src/routes/`) validam entrada e mapeiam resultados; regras de negócio e acesso ao banco ficam em `src/services/` (`tickets.ts`, `users.ts`), que retornam `ServiceResult` (`{ ok, data }` ou `{ ok, error }`)
 
 ### Estrutura do projeto
 
@@ -49,9 +50,13 @@ ticket-triage-api/
 │   │   ├── config.ts            # parsePort e resolveHost
 │   │   ├── policies.ts          # constantes/limites de segurança
 │   │   └── validation.ts        # schemas Zod de entrada e params
+│   ├── services/
+│   │   ├── result.ts            # ServiceResult e códigos de erro de domínio
+│   │   ├── tickets.ts           # regras de negócio de tickets e atendimento
+│   │   └── users.ts             # regras de negócio de usuários
 │   └── routes/
-│       ├── tickets.ts           # /tickets, filas, claim, updates e finish
-│       └── users.ts             # /user e /user/:id/tickets
+│       ├── tickets.ts           # camada HTTP de /tickets, filas, claim, updates e finish
+│       └── users.ts             # camada HTTP de /user e /user/:id/tickets
 └── tests/
     ├── ai/
     │   ├── client.test.ts
@@ -61,6 +66,9 @@ ticket-triage-api/
     │   └── users-handlers.test.ts
     ├── routes/
     │   └── tickets-add.test.ts
+    ├── services/
+    │   ├── tickets.test.ts
+    │   └── users.test.ts
     ├── security/
     │   ├── ai-errors.test.ts
     │   ├── config.test.ts

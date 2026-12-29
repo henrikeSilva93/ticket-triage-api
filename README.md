@@ -224,13 +224,18 @@ O arquivo `api.http` na raiz do projeto contém requisições prontas para testa
 │   │   ├── config.ts       # validação de HOST/PORT
 │   │   ├── policies.ts     # limites e constantes de segurança
 │   │   └── validation.ts   # schemas Zod de entrada
+│   ├── services/
+│   │   ├── result.ts       # ServiceResult e códigos de erro de domínio
+│   │   ├── tickets.ts      # regras de negócio de tickets e atendimento
+│   │   └── users.ts        # regras de negócio de usuários
 │   └── routes/
-│       ├── tickets.ts      # /tickets, filas, claim, updates e finish
-│       └── users.ts        # /user e /user/:id/tickets
+│       ├── tickets.ts      # HTTP: validação e mapeamento de erros de /tickets
+│       └── users.ts        # HTTP: validação e mapeamento de erros de /user
 ├── tests/
 │   ├── ai/                 # testes do client e do agente de triagem
 │   ├── db/                 # testes de schema/migrations (tickets, usuários e handlers)
 │   ├── routes/             # testes da rota POST /tickets/add
+│   ├── services/           # testes unitários das regras de negócio
 │   ├── security/           # testes de headers, limites, XSS, SQLi, prompt etc.
 │   ├── queues.test.ts      # testes das filas
 │   ├── tickets-handling.test.ts # testes de claim, updates e finish
