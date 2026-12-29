@@ -9,7 +9,7 @@ import {
   it,
 } from "vitest";
 import { db, sqlite } from "../../src/db/client.js";
-import { ticketHandlers, tickets, users } from "../../src/db/schema.js";
+import { ticketHandlers, tickets, ticketUpdates, users } from "../../src/db/schema.js";
 import {
   addTicketUpdate,
   claimTicket,
@@ -18,6 +18,7 @@ import {
   listTicketsByQueue,
   registerTicket,
 } from "../../src/services/tickets.js";
+import { insertHandler, messagesOf } from "../helpers/ticket-updates.js";
 
 const SEED_USER_ID = "c0000000-0000-4000-8000-000000000001";
 const MISSING_ID = "00000000-0000-4000-8000-000000000999";
@@ -43,14 +44,6 @@ function insertTicket(
     .get();
 }
 
-function insertHandler(ticketId: string, userId: string, updates = "") {
-  return db
-    .insert(ticketHandlers)
-    .values({ ticketId, userId, updates })
-    .returning()
-    .get();
-}
-
 function setupInProgress(updates = "") {
   const handlerUser = createUser("Atendente", `atendente-${Date.now()}-${Math.random()}@example.com`);
   const ticket = insertTicket({ status: "EM ANDAMENTO" });
@@ -64,6 +57,7 @@ describe("services/tickets", () => {
   });
 
   beforeEach(() => {
+    db.delete(ticketUpdates).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -126,6 +120,36 @@ describe("services/tickets", () => {
     expect(listTicketsByQueue("IA").map((ticket) => ticket.id)).toEqual(["ia"]);
   });
 
+  it("as listagens associam a cada ticket só as suas atualizações, da mais antiga para a mais nova", () => {
+    const first = insertTicket({ id: "primeiro" });
+    const second = insertTicket({ id: "segundo" });
+    insertTicket({ id: "sem-andamento" });
+    const at = (ticketId: string, message: string, createdAt: string) => ({
+      ticketId,
+      userId: SEED_USER_ID,
+      message,
+      createdAt,
+    });
+    db.insert(ticketUpdates)
+      .values([
+        at(first.id, "B1", "2026-01-02 10:00:00"),
+        at(second.id, "outro", "2026-01-01 10:00:00"),
+        at(first.id, "B2", "2026-01-02 10:00:00"),
+        at(first.id, "A", "2026-01-01 10:00:00"),
+      ])
+      .run();
+
+    for (const list of [listTickets(), listTicketsByQueue("HUMANO")]) {
+      expect(
+        Object.fromEntries(list.map((t) => [t.id, messagesOf(t.updates)])),
+      ).toEqual({
+        primeiro: ["A", "B1", "B2"],
+        segundo: ["outro"],
+        "sem-andamento": [],
+      });
+    }
+  });
+
   describe("claimTicket", () => {
     it("cria handler e muda status para EM ANDAMENTO", () => {
       const ticket = insertTicket();
@@ -135,10 +159,10 @@ describe("services/tickets", () => {
       expect(result.ok).toBe(true);
       if (!result.ok) return;
       expect(result.data.ticket.status).toBe("EM ANDAMENTO");
+      expect(result.data.ticket.updates).toEqual([]);
       expect(result.data.handler).toMatchObject({
         ticketId: ticket.id,
         userId: SEED_USER_ID,
-        updates: "",
       });
     });
 
@@ -174,14 +198,17 @@ describe("services/tickets", () => {
   });
 
   describe("addTicketUpdate", () => {
-    it("acrescenta andamento com separador de linha", () => {
+    it("acrescenta um registro sem alterar os anteriores", () => {
       const { ticket, handlerUser, handler } = setupInProgress("Primeiro");
 
       const result = addTicketUpdate(ticket.id, handlerUser.id, "Segundo");
 
       expect(result.ok).toBe(true);
       if (!result.ok) return;
-      expect(result.data.handler.updates).toBe("Primeiro\nSegundo");
+      expect(messagesOf(result.data.ticket.updates)).toEqual([
+        "Primeiro",
+        "Segundo",
+      ]);
       expect(result.data.handler.id).toBe(handler.id);
     });
 

@@ -20,8 +20,9 @@ vi.mock("../src/ai/triage-agent.js", () => ({
 
 import { buildApp } from "../src/app.js";
 import { db, sqlite } from "../src/db/client.js";
-import { ticketHandlers, tickets, triageJobs, users } from "../src/db/schema.js";
+import { ticketHandlers, tickets, ticketUpdates, triageJobs, users } from "../src/db/schema.js";
 import { mockRegisterTicket, processTriageQueue } from "./helpers/triage-mock.js";
+import { insertHandler, messagesOf, storedUpdates } from "./helpers/ticket-updates.js";
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -47,14 +48,6 @@ function insertTicket(
       userId: SEED_USER_ID,
       ...overrides,
     })
-    .returning()
-    .get();
-}
-
-function insertHandler(ticketId: string, userId: string, updates = "") {
-  return db
-    .insert(ticketHandlers)
-    .values({ ticketId, userId, updates })
     .returning()
     .get();
 }
@@ -117,6 +110,7 @@ describe("rotas de atendimento de tickets", () => {
   beforeEach(() => {
     triageAndRegisterTicketMock.mockReset();
     db.delete(triageJobs).run();
+    db.delete(ticketUpdates).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -128,7 +122,7 @@ describe("rotas de atendimento de tickets", () => {
   });
 
   describe("POST /tickets/:id/claim", () => {
-    it("retorna 201, cria handler com updates vazio e muda o status para EM ANDAMENTO sem alterar os demais campos", async () => {
+    it("retorna 201, cria handler, devolve updates vazio e muda o status para EM ANDAMENTO sem alterar os demais campos", async () => {
       const handlerUser = createUser("Atendente", "atendente@example.com");
       const ticket = insertTicket({
         userId: SEED_USER_ID,
@@ -150,11 +144,11 @@ describe("rotas de atendimento de tickets", () => {
       expect(body.ticket).toEqual({
         ...ticket,
         status: "EM ANDAMENTO",
+        updates: [],
       });
       expect(body.handler).toMatchObject({
         ticketId: ticket.id,
         userId: handlerUser.id,
-        updates: "",
       });
       expect(body.handler.id).toMatch(UUID_REGEX);
       expect(body.handler.createdAt).toMatch(TIMESTAMP_REGEX);
@@ -165,7 +159,7 @@ describe("rotas de atendimento de tickets", () => {
         .from(tickets)
         .where(eq(tickets.id, ticket.id))
         .get();
-      expect(persistedTicket).toEqual(body.ticket);
+      expect({ ...persistedTicket, updates: [] }).toEqual(body.ticket);
 
       const persistedHandler = db
         .select()
@@ -311,7 +305,7 @@ describe("rotas de atendimento de tickets", () => {
   });
 
   describe("PATCH /tickets/:id/updates", () => {
-    it("retorna 200, acumula andamentos com quebra de linha e atualiza updatedAt", async () => {
+    it("retorna 200, registra andamentos em ordem, com autor e data, e atualiza updatedAt", async () => {
       const setup = setupInProgress();
       const oldUpdatedAt = "2000-01-01 00:00:00";
       const firstBefore = setHandlerUpdatedAt(
@@ -330,12 +324,22 @@ describe("rotas de atendimento de tickets", () => {
 
       expect(firstResponse.statusCode).toBe(200);
       const firstBody = firstResponse.json();
-      expect(firstBody.ticket).toEqual(setup.ticket);
+      expect(firstBody.ticket).toEqual({
+        ...setup.ticket,
+        updates: [
+          {
+            id: expect.stringMatching(UUID_REGEX),
+            ticketId: setup.ticket.id,
+            userId: setup.handlerUser.id,
+            message: "primeira atualização",
+            createdAt: expect.stringMatching(TIMESTAMP_REGEX),
+          },
+        ],
+      });
       expect(firstBody.handler).toMatchObject({
         id: firstBefore.id,
         ticketId: setup.ticket.id,
         userId: setup.handlerUser.id,
-        updates: "primeira atualização",
         createdAt: firstBefore.createdAt,
       });
       expect(firstBody.handler.updatedAt).not.toBe(oldUpdatedAt);
@@ -355,12 +359,19 @@ describe("rotas de atendimento de tickets", () => {
 
       expect(secondResponse.statusCode).toBe(200);
       const secondBody = secondResponse.json();
-      expect(secondBody.ticket).toEqual(setup.ticket);
+      expect(secondBody.ticket).toEqual({
+        ...setup.ticket,
+        updates: storedUpdates(setup.ticket.id),
+      });
+      expect(messagesOf(secondBody.ticket.updates)).toEqual([
+        "primeira atualização",
+        "segunda atualização",
+      ]);
+      expect(secondBody.ticket.updates[0]).toEqual(firstBody.ticket.updates[0]);
       expect(secondBody.handler).toMatchObject({
         id: firstBefore.id,
         ticketId: setup.ticket.id,
         userId: setup.handlerUser.id,
-        updates: "primeira atualização\nsegunda atualização",
         createdAt: firstBefore.createdAt,
       });
       expect(secondBody.handler.updatedAt).not.toBe(secondOldUpdatedAt);
@@ -416,6 +427,7 @@ describe("rotas de atendimento de tickets", () => {
             .where(eq(ticketHandlers.ticketId, setup.ticket.id))
             .get(),
         ).toEqual(handlerBefore);
+        expect(messagesOf(storedUpdates(setup.ticket.id))).toEqual(["andamento existente"]);
         expect(
           db.select().from(tickets).where(eq(tickets.id, setup.ticket.id)).get(),
         ).toEqual(setup.ticket);
@@ -482,6 +494,7 @@ describe("rotas de atendimento de tickets", () => {
           .where(eq(ticketHandlers.ticketId, setup.ticket.id))
           .get(),
       ).toEqual(handlerBefore);
+      expect(messagesOf(storedUpdates(setup.ticket.id))).toEqual([]);
       expect(
         db.select().from(tickets).where(eq(tickets.id, setup.ticket.id)).get(),
       ).toEqual(setup.ticket);
@@ -520,6 +533,7 @@ describe("rotas de atendimento de tickets", () => {
             .where(eq(ticketHandlers.ticketId, ticket.id))
             .get(),
         ).toEqual(handlerBefore);
+        expect(messagesOf(storedUpdates(ticket.id))).toEqual(["existente"]);
         expect(handler.id).toBe(handlerBefore.id);
       },
     );
@@ -545,12 +559,12 @@ describe("rotas de atendimento de tickets", () => {
       expect(body.ticket).toEqual({
         ...setup.ticket,
         status: "FINALIZADO",
+        updates: storedUpdates(setup.ticket.id),
       });
       expect(body.handler).toMatchObject({
         id: handlerBefore.id,
         ticketId: setup.ticket.id,
         userId: setup.handlerUser.id,
-        updates: "andamento registrado",
         createdAt: handlerBefore.createdAt,
       });
       expect(body.handler.updatedAt).not.toBe(oldUpdatedAt);
@@ -561,7 +575,11 @@ describe("rotas de atendimento de tickets", () => {
         .from(tickets)
         .where(eq(tickets.id, setup.ticket.id))
         .get();
-      expect(persistedTicket).toEqual(body.ticket);
+      expect(messagesOf(body.ticket.updates)).toEqual(["andamento registrado"]);
+      expect({
+        ...persistedTicket,
+        updates: storedUpdates(setup.ticket.id),
+      }).toEqual(body.ticket);
       expect(persistedTicket).toMatchObject({
         status: "FINALIZADO",
         queue: "HUMANO",
@@ -619,6 +637,7 @@ describe("rotas de atendimento de tickets", () => {
             .where(eq(ticketHandlers.ticketId, setup.ticket.id))
             .get(),
         ).toEqual(handlerBefore);
+        expect(messagesOf(storedUpdates(setup.ticket.id))).toEqual(["andamento existente"]);
       },
     );
 
@@ -684,6 +703,7 @@ describe("rotas de atendimento de tickets", () => {
           .where(eq(ticketHandlers.ticketId, setup.ticket.id))
           .get(),
       ).toEqual(handlerBefore);
+      expect(messagesOf(storedUpdates(setup.ticket.id))).toEqual(["andamento existente"]);
     });
 
     it.each(["FINALIZADO", "PENDENTE"] as const)(
@@ -719,6 +739,7 @@ describe("rotas de atendimento de tickets", () => {
             .where(eq(ticketHandlers.ticketId, ticket.id))
             .get(),
         ).toEqual(handlerBefore);
+        expect(messagesOf(storedUpdates(ticket.id))).toEqual(["existente"]);
       },
     );
   });
@@ -792,12 +813,12 @@ describe("rotas de atendimento de tickets", () => {
       expect(claimed.ticket).toEqual({
         ...created,
         status: "EM ANDAMENTO",
+        updates: [],
       });
       expect(claimed.ticket).toMatchObject(immutableFields);
       expect(claimed.handler).toMatchObject({
         ticketId: created.id,
         userId: attendant.id,
-        updates: "",
       });
       const handlerId = claimed.handler.id as string;
 
@@ -815,7 +836,9 @@ describe("rotas de atendimento de tickets", () => {
         ...immutableFields,
         status: "EM ANDAMENTO",
       });
-      expect(firstUpdated.handler.updates).toBe("Iniciado atendimento");
+      expect(messagesOf(firstUpdated.ticket.updates)).toEqual([
+        "Iniciado atendimento",
+      ]);
 
       const secondUpdateResponse = await app.inject({
         method: "PATCH",
@@ -831,9 +854,10 @@ describe("rotas de atendimento de tickets", () => {
         ...immutableFields,
         status: "EM ANDAMENTO",
       });
-      expect(secondUpdated.handler.updates).toBe(
-        "Iniciado atendimento\nAguardando peça",
-      );
+      expect(messagesOf(secondUpdated.ticket.updates)).toEqual([
+        "Iniciado atendimento",
+        "Aguardando peça",
+      ]);
 
       const finishResponse = await app.inject({
         method: "POST",
@@ -845,24 +869,24 @@ describe("rotas de atendimento de tickets", () => {
       expect(finished.ticket).toEqual({
         ...created,
         status: "FINALIZADO",
+        updates: secondUpdated.ticket.updates,
       });
       expect(finished.ticket).toMatchObject(immutableFields);
       expect(finished.handler).toMatchObject({
         id: handlerId,
         ticketId: created.id,
         userId: attendant.id,
-        updates: "Iniciado atendimento\nAguardando peça",
       });
       expect(finished.handler.updatedAt).toMatch(TIMESTAMP_REGEX);
 
       const expectedItem = {
         ...immutableFields,
         status: "FINALIZADO",
+        updates: secondUpdated.ticket.updates,
         handling: {
           id: handlerId,
           ticketId: created.id,
           userId: attendant.id,
-          updates: "Iniciado atendimento\nAguardando peça",
           createdAt: finished.handler.createdAt,
           updatedAt: finished.handler.updatedAt,
         },
@@ -891,8 +915,15 @@ describe("rotas de atendimento de tickets", () => {
         {
           ...created,
           status: "FINALIZADO",
+          updates: secondUpdated.ticket.updates,
         },
       ]);
+
+      const queueResponse = await app.inject({
+        method: "GET",
+        url: "/queues/HUMANO/tickets",
+      });
+      expect(queueResponse.json()).toEqual(allTicketsResponse.json());
     });
   });
 });

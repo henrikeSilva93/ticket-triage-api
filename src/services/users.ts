@@ -4,7 +4,6 @@ import {
   ticketHandlers,
   tickets,
   users,
-  type Ticket,
   type TicketHandler,
   type User,
 } from "../db/schema.js";
@@ -14,8 +13,9 @@ import {
   type ServiceResult,
   type UserServiceErrorCode,
 } from "./result.js";
+import { withUpdates, type TicketWithUpdates } from "./ticket-updates.js";
 
-export type UserTicket = Ticket & {
+export type UserTicket = TicketWithUpdates & {
   handling: TicketHandler | null;
 };
 
@@ -103,7 +103,6 @@ export function listUserTickets(
         id: ticketHandlers.id,
         ticketId: ticketHandlers.ticketId,
         userId: ticketHandlers.userId,
-        updates: ticketHandlers.updates,
         createdAt: ticketHandlers.createdAt,
         updatedAt: ticketHandlers.updatedAt,
       },
@@ -119,5 +118,5 @@ export function listUserTickets(
     handling: handling && handling.id !== null ? handling : null,
   }));
 
-  return ok(result);
+  return ok(withUpdates(result));
 }

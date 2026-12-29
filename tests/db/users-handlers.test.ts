@@ -72,6 +72,7 @@ describe("schema/migrations das tabelas users e ticket_handlers", () => {
     expect(tableNames).toEqual([
       { name: "example_items" },
       { name: "ticket_handlers" },
+      { name: "ticket_updates" },
       { name: "tickets" },
       { name: "triage_jobs" },
       { name: "users" },
@@ -212,7 +213,6 @@ describe("schema/migrations das tabelas users e ticket_handlers", () => {
       "id",
       "ticket_id",
       "user_id",
-      "updates",
       "created_at",
       "updated_at",
     ]);
@@ -223,8 +223,6 @@ describe("schema/migrations das tabelas users e ticket_handlers", () => {
     expect(byName.id!.pk).toBe(1);
     expect(byName.ticket_id!.notnull).toBe(1);
     expect(byName.user_id!.notnull).toBe(1);
-    expect(byName.updates!.notnull).toBe(1);
-    expect(byName.updates!.dflt_value).toBe("''");
     expect(byName.created_at!.notnull).toBe(1);
     expect(byName.created_at!.dflt_value).toMatch(/CURRENT_TIMESTAMP/i);
     expect(byName.updated_at!.notnull).toBe(1);
@@ -263,7 +261,7 @@ describe("schema/migrations das tabelas users e ticket_handlers", () => {
 
     const raw = sqlite
       .prepare(
-        "SELECT id, ticket_id, user_id, updates, created_at, updated_at FROM ticket_handlers WHERE id = ?",
+        "SELECT id, ticket_id, user_id, created_at, updated_at FROM ticket_handlers WHERE id = ?",
       )
       .get("handler-1") as Record<string, unknown>;
 
@@ -271,7 +269,6 @@ describe("schema/migrations das tabelas users e ticket_handlers", () => {
       id: "handler-1",
       ticket_id: ticket.id,
       user_id: SEED_USER_ID,
-      updates: "",
     });
     expect(raw.created_at).toMatch(TIMESTAMP_REGEX);
     expect(raw.updated_at).toMatch(TIMESTAMP_REGEX);
@@ -283,7 +280,6 @@ describe("schema/migrations das tabelas users e ticket_handlers", () => {
       .returning()
       .get();
     expect(handler.id).toMatch(UUID_REGEX);
-    expect(handler.updates).toBe("");
     expect(handler.createdAt).toMatch(TIMESTAMP_REGEX);
     expect(handler.updatedAt).toMatch(TIMESTAMP_REGEX);
   });

@@ -2,13 +2,14 @@ import { ne } from "drizzle-orm";
 import { migrate } from "drizzle-orm/better-sqlite3/migrator";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, sqlite } from "../../src/db/client.js";
-import { ticketHandlers, tickets, users } from "../../src/db/schema.js";
+import { ticketHandlers, tickets, ticketUpdates, users } from "../../src/db/schema.js";
 import {
   createUser,
   getUserById,
   listUserTickets,
   listUsers,
 } from "../../src/services/users.js";
+import { insertHandler, messagesOf } from "../helpers/ticket-updates.js";
 
 const SEED_USER_ID = "c0000000-0000-4000-8000-000000000001";
 const MISSING_ID = "00000000-0000-4000-8000-000000000999";
@@ -19,6 +20,7 @@ describe("services/users", () => {
   });
 
   beforeEach(() => {
+    db.delete(ticketUpdates).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -97,13 +99,7 @@ describe("services/users", () => {
       })
       .returning()
       .get();
-    db.insert(ticketHandlers)
-      .values({
-        ticketId: ticket.id,
-        userId: handlerUser.data.id,
-        updates: "Andamento",
-      })
-      .run();
+    insertHandler(ticket.id, handlerUser.data.id, "Andamento");
 
     const creatorTickets = listUserTickets(created.data.id);
     const handlerTickets = listUserTickets(handlerUser.data.id);
@@ -114,8 +110,8 @@ describe("services/users", () => {
     expect(creatorTickets.data[0]?.handling).toMatchObject({
       ticketId: ticket.id,
       userId: handlerUser.data.id,
-      updates: "Andamento",
     });
+    expect(messagesOf(creatorTickets.data[0]!.updates)).toEqual(["Andamento"]);
 
     expect(handlerTickets.ok).toBe(true);
     if (!handlerTickets.ok) return;

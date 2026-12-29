@@ -44,6 +44,7 @@ describe("schema/migration da tabela tickets", () => {
     expect(tableNames).toEqual([
       { name: "example_items" },
       { name: "ticket_handlers" },
+      { name: "ticket_updates" },
       { name: "tickets" },
       { name: "triage_jobs" },
       { name: "users" },

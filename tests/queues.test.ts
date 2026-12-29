@@ -19,7 +19,7 @@ vi.mock("../src/ai/triage-agent.js", () => ({
 
 import { buildApp } from "../src/app.js";
 import { db, sqlite } from "../src/db/client.js";
-import { ticketHandlers, tickets, triageJobs } from "../src/db/schema.js";
+import { ticketHandlers, tickets, ticketUpdates, triageJobs } from "../src/db/schema.js";
 import { mockRegisterTicket, processTriageQueue } from "./helpers/triage-mock.js";
 
 const SEED_USER_ID = "c0000000-0000-4000-8000-000000000001";
@@ -36,6 +36,7 @@ describe("GET /queues/:type/tickets", () => {
   beforeEach(() => {
     triageAndRegisterTicketMock.mockReset();
     db.delete(triageJobs).run();
+    db.delete(ticketUpdates).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
   });

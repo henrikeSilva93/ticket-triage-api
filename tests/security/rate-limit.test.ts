@@ -20,7 +20,7 @@ vi.mock("../../src/ai/triage-agent.js", () => ({
 
 import { buildApp } from "../../src/app.js";
 import { db, sqlite } from "../../src/db/client.js";
-import { ticketHandlers, tickets, triageJobs, users } from "../../src/db/schema.js";
+import { ticketHandlers, tickets, ticketUpdates, triageJobs, users } from "../../src/db/schema.js";
 import { expectSecurityHeaders, SEED_USER_ID } from "./helpers.js";
 
 describe("rate limit", () => {
@@ -35,6 +35,7 @@ describe("rate limit", () => {
   beforeEach(() => {
     triageAndRegisterTicketMock.mockReset();
     db.delete(triageJobs).run();
+    db.delete(ticketUpdates).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();

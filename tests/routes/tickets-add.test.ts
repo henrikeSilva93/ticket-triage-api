@@ -19,7 +19,7 @@ vi.mock("../../src/ai/triage-agent.js", () => ({
 
 import { buildApp } from "../../src/app.js";
 import { db, sqlite } from "../../src/db/client.js";
-import { ticketHandlers, tickets, triageJobs } from "../../src/db/schema.js";
+import { ticketHandlers, tickets, ticketUpdates, triageJobs } from "../../src/db/schema.js";
 import { mockRegisterTicket, processTriageQueue } from "../helpers/triage-mock.js";
 
 const UUID_REGEX =
@@ -39,6 +39,7 @@ describe("POST /tickets/add", () => {
   beforeEach(() => {
     triageAndRegisterTicketMock.mockReset();
     db.delete(triageJobs).run();
+    db.delete(ticketUpdates).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
   });

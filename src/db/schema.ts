@@ -85,7 +85,6 @@ export const ticketHandlers = sqliteTable("ticket_handlers", {
   userId: text("user_id")
     .notNull()
     .references(() => users.id),
-  updates: text("updates").notNull().default(""),
   createdAt: text("created_at")
     .notNull()
     .default(sql`CURRENT_TIMESTAMP`),
@@ -95,6 +94,28 @@ export const ticketHandlers = sqliteTable("ticket_handlers", {
 });
 
 export type TicketHandler = typeof ticketHandlers.$inferSelect;
+
+export const ticketUpdates = sqliteTable(
+  "ticket_updates",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => randomUUID()),
+    ticketId: text("ticket_id")
+      .notNull()
+      .references(() => tickets.id),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id),
+    message: text("message", { length: 1000 }).notNull(),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP`),
+  },
+  (t) => [index("ticket_updates_ticket_id_idx").on(t.ticketId)],
+);
+
+export type TicketUpdate = typeof ticketUpdates.$inferSelect;
 
 export const TRIAGE_JOB_STATUSES = [
   "NA_FILA",

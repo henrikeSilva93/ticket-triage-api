@@ -20,7 +20,7 @@ vi.mock("../../src/ai/triage-agent.js", () => ({
 
 import { buildApp } from "../../src/app.js";
 import { db, sqlite } from "../../src/db/client.js";
-import { ticketHandlers, tickets, users } from "../../src/db/schema.js";
+import { ticketHandlers, tickets, ticketUpdates, users } from "../../src/db/schema.js";
 import {
   expectSecurityHeaders,
   nextRemoteAddress,
@@ -38,6 +38,7 @@ describe("headers de segurança e tratamento de erros HTTP", () => {
 
   beforeEach(() => {
     triageAndRegisterTicketMock.mockReset();
+    db.delete(ticketUpdates).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();

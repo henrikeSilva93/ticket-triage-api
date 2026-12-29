@@ -3,6 +3,7 @@ import { db } from "../db/client.js";
 import {
   ticketHandlers,
   tickets,
+  ticketUpdates,
   users,
   type QueueType,
   type Ticket,
@@ -16,18 +17,25 @@ import {
   type TicketServiceErrorCode,
 } from "./result.js";
 import { getTicketQueue } from "./ticket-rules.js";
+import {
+  withTicketUpdates,
+  withUpdates,
+  type TicketWithUpdates,
+} from "./ticket-updates.js";
 
-export function listTickets(): Ticket[] {
-  return db.select().from(tickets).all();
+export function listTickets(): TicketWithUpdates[] {
+  return withUpdates(db.select().from(tickets).all());
 }
 
-export function listTicketsByQueue(queue: QueueType): Ticket[] {
-  return db
-    .select()
-    .from(tickets)
-    .where(eq(tickets.queue, queue))
-    .orderBy(desc(tickets.score), asc(tickets.createdAt))
-    .all();
+export function listTicketsByQueue(queue: QueueType): TicketWithUpdates[] {
+  return withUpdates(
+    db
+      .select()
+      .from(tickets)
+      .where(eq(tickets.queue, queue))
+      .orderBy(desc(tickets.score), asc(tickets.createdAt))
+      .all(),
+  );
 }
 
 export type RegisterTicketInput = {
@@ -72,7 +80,7 @@ export function claimTicket(
   ticketId: string,
   userId: string,
 ): ServiceResult<
-  { ticket: Ticket; handler: TicketHandler },
+  { ticket: TicketWithUpdates; handler: TicketHandler },
   TicketServiceErrorCode
 > {
   // IMMEDIATE obtém o lock de escrita antes das leituras: nenhuma outra conexão
@@ -110,11 +118,7 @@ export function claimTicket(
 
     const handler = tx
       .insert(ticketHandlers)
-      .values({
-        ticketId,
-        userId,
-        updates: "",
-      })
+      .values({ ticketId, userId })
       .returning()
       .get();
 
@@ -125,7 +129,7 @@ export function claimTicket(
       .returning()
       .get();
 
-    return ok({ ticket: updatedTicket, handler });
+    return ok({ ticket: withTicketUpdates(updatedTicket), handler });
   }, { behavior: "immediate" });
 }
 
@@ -134,7 +138,7 @@ export function addTicketUpdate(
   userId: string,
   update: string,
 ): ServiceResult<
-  { ticket: Ticket; handler: TicketHandler },
+  { ticket: TicketWithUpdates; handler: TicketHandler },
   TicketServiceErrorCode
 > {
   // IMMEDIATE obtém o lock de escrita antes das leituras: nenhuma outra conexão
@@ -164,26 +168,27 @@ export function addTicketUpdate(
       return fail("TICKET_NOT_IN_PROGRESS");
     }
 
-    const updates =
-      handler.updates.length === 0
-        ? update
-        : `${handler.updates}\n${update}`;
+    const accumulatedLength = tx
+      .select({ message: ticketUpdates.message })
+      .from(ticketUpdates)
+      .where(eq(ticketUpdates.ticketId, ticketId))
+      .all()
+      .reduce((total, { message }) => total + message.length, 0);
 
-    if (updates.length > MAX_TICKET_UPDATES_LENGTH) {
+    if (accumulatedLength + update.length > MAX_TICKET_UPDATES_LENGTH) {
       return fail("TICKET_UPDATES_LIMIT_REACHED");
     }
 
+    tx.insert(ticketUpdates).values({ ticketId, userId, message: update }).run();
+
     const updatedHandler = tx
       .update(ticketHandlers)
-      .set({
-        updates,
-        updatedAt: sql`CURRENT_TIMESTAMP`,
-      })
+      .set({ updatedAt: sql`CURRENT_TIMESTAMP` })
       .where(eq(ticketHandlers.ticketId, ticketId))
       .returning()
       .get();
 
-    return ok({ ticket, handler: updatedHandler });
+    return ok({ ticket: withTicketUpdates(ticket), handler: updatedHandler });
   }, { behavior: "immediate" });
 }
 
@@ -191,7 +196,7 @@ export function finishTicket(
   ticketId: string,
   userId: string,
 ): ServiceResult<
-  { ticket: Ticket; handler: TicketHandler },
+  { ticket: TicketWithUpdates; handler: TicketHandler },
   TicketServiceErrorCode
 > {
   // IMMEDIATE obtém o lock de escrita antes das leituras: nenhuma outra conexão
@@ -235,6 +240,6 @@ export function finishTicket(
       .returning()
       .get();
 
-    return ok({ ticket: updatedTicket, handler: updatedHandler });
+    return ok({ ticket: withTicketUpdates(updatedTicket), handler: updatedHandler });
   }, { behavior: "immediate" });
 }

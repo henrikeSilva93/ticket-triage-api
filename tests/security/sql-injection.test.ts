@@ -1,4 +1,4 @@
-import { eq, ne } from "drizzle-orm";
+import { ne } from "drizzle-orm";
 import { migrate } from "drizzle-orm/better-sqlite3/migrator";
 import {
   afterAll,
@@ -20,9 +20,10 @@ vi.mock("../../src/ai/triage-agent.js", () => ({
 
 import { buildApp } from "../../src/app.js";
 import { db, sqlite } from "../../src/db/client.js";
-import { ticketHandlers, tickets, triageJobs, users } from "../../src/db/schema.js";
+import { ticketHandlers, tickets, ticketUpdates, triageJobs, users } from "../../src/db/schema.js";
 import { mockRegisterTicket, processTriageQueue } from "../helpers/triage-mock.js";
 import { nextRemoteAddress, SEED_USER_ID } from "./helpers.js";
+import { insertHandler, messagesOf, storedUpdates } from "../helpers/ticket-updates.js";
 
 const SQLI_PAYLOADS = [
   ["or-true", "' OR 1=1 --"],
@@ -59,13 +60,7 @@ function setupInProgress() {
     .returning()
     .get();
 
-  db.insert(ticketHandlers)
-    .values({
-      ticketId: ticket.id,
-      userId: SEED_USER_ID,
-      updates: "andamento inicial",
-    })
-    .run();
+  insertHandler(ticket.id, SEED_USER_ID, "andamento inicial");
 
   return ticket;
 }
@@ -82,6 +77,7 @@ describe("regressão de SQL injection", () => {
   beforeEach(() => {
     triageAndRegisterTicketMock.mockReset();
     db.delete(triageJobs).run();
+    db.delete(ticketUpdates).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -175,16 +171,15 @@ describe("regressão de SQL injection", () => {
       });
 
       expect(response.statusCode).toBe(200);
-      expect(response.json().handler.updates).toBe(
-        `andamento inicial\n${payload}`,
-      );
+      expect(messagesOf(response.json().ticket.updates)).toEqual([
+        "andamento inicial",
+        payload,
+      ]);
 
-      const persisted = db
-        .select()
-        .from(ticketHandlers)
-        .where(eq(ticketHandlers.ticketId, ticket.id))
-        .get();
-      expect(persisted!.updates).toBe(`andamento inicial\n${payload}`);
+      expect(messagesOf(storedUpdates(ticket.id))).toEqual([
+        "andamento inicial",
+        payload,
+      ]);
 
       expectCoreTablesIntact();
       expect(

@@ -20,12 +20,13 @@ vi.mock("../../src/ai/triage-agent.js", () => ({
 
 import { buildApp } from "../../src/app.js";
 import { db, sqlite } from "../../src/db/client.js";
-import { ticketHandlers, tickets, users } from "../../src/db/schema.js";
+import { ticketHandlers, tickets, ticketUpdates, users } from "../../src/db/schema.js";
 import {
   expectSecurityHeaders,
   nextRemoteAddress,
   SEED_USER_ID,
 } from "./helpers.js";
+import { insertHandler, messagesOf, storedUpdates } from "../helpers/ticket-updates.js";
 
 function setupInProgress(updates: string) {
   const ticket = db
@@ -40,15 +41,7 @@ function setupInProgress(updates: string) {
     .returning()
     .get();
 
-  const handler = db
-    .insert(ticketHandlers)
-    .values({
-      ticketId: ticket.id,
-      userId: SEED_USER_ID,
-      updates,
-    })
-    .returning()
-    .get();
+  insertHandler(ticket.id, SEED_USER_ID, updates);
 
   db.update(ticketHandlers)
     .set({ updatedAt: "2000-01-01 00:00:00" })
@@ -61,7 +54,7 @@ function setupInProgress(updates: string) {
     .where(eq(ticketHandlers.ticketId, ticket.id))
     .get();
 
-  return { ticket, handler, handlerBefore };
+  return { ticket, handlerBefore };
 }
 
 describe("limite acumulado de updates por ticket", () => {
@@ -75,6 +68,7 @@ describe("limite acumulado de updates por ticket", () => {
 
   beforeEach(() => {
     triageAndRegisterTicketMock.mockReset();
+    db.delete(ticketUpdates).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -111,8 +105,7 @@ describe("limite acumulado de updates por ticket", () => {
       .where(eq(ticketHandlers.ticketId, ticket.id))
       .get();
     expect(handlerAfter).toEqual(handlerBefore);
-    expect(handlerAfter!.updates).toBe(existingUpdates);
-    expect(handlerAfter!.updates.length).toBe(19_950);
+    expect(messagesOf(storedUpdates(ticket.id))).toEqual([existingUpdates]);
     expect(
       db.select().from(tickets).where(eq(tickets.id, ticket.id)).get(),
     ).toEqual(ticket);
@@ -120,7 +113,7 @@ describe("limite acumulado de updates por ticket", () => {
 
   it("aceita update que deixa o acumulado exatamente em 20000 e rejeita o próximo", async () => {
     const existingUpdates = "a".repeat(19_000);
-    const update = "b".repeat(999);
+    const update = "b".repeat(1000);
     const { ticket } = setupInProgress(existingUpdates);
 
     const accepted = await app.inject({
@@ -131,18 +124,10 @@ describe("limite acumulado de updates por ticket", () => {
     });
 
     expect(accepted.statusCode).toBe(200);
-    expect(accepted.json().handler.updates).toBe(
-      `${existingUpdates}\n${update}`,
-    );
-    expect(accepted.json().handler.updates).toHaveLength(20_000);
-
-    const handlerAtLimit = db
-      .select()
-      .from(ticketHandlers)
-      .where(eq(ticketHandlers.ticketId, ticket.id))
-      .get();
-    expect(handlerAtLimit!.updates).toHaveLength(20_000);
-    expect(handlerAtLimit!.updates).toBe(`${existingUpdates}\n${update}`);
+    expect(messagesOf(accepted.json().ticket.updates)).toEqual([
+      existingUpdates,
+      update,
+    ]);
 
     const rejected = await app.inject({
       method: "PATCH",
@@ -156,12 +141,9 @@ describe("limite acumulado de updates por ticket", () => {
       error: "Ticket updates limit reached",
     });
 
-    const handlerAfterRejection = db
-      .select()
-      .from(ticketHandlers)
-      .where(eq(ticketHandlers.ticketId, ticket.id))
-      .get();
-    expect(handlerAfterRejection).toEqual(handlerAtLimit);
-    expect(handlerAfterRejection!.updates).toHaveLength(20_000);
+    expect(messagesOf(storedUpdates(ticket.id))).toEqual([
+      existingUpdates,
+      update,
+    ]);
   });
 });

@@ -10,7 +10,8 @@ import {
 } from "vitest";
 import { buildApp } from "../src/app.js";
 import { db, sqlite } from "../src/db/client.js";
-import { ticketHandlers, tickets, users } from "../src/db/schema.js";
+import { ticketHandlers, tickets, ticketUpdates, users } from "../src/db/schema.js";
+import { insertHandler, messagesOf } from "./helpers/ticket-updates.js";
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -39,18 +40,6 @@ function insertTicket(
     .get();
 }
 
-function insertHandler(
-  ticketId: string,
-  userId: string,
-  updates = "",
-) {
-  return db
-    .insert(ticketHandlers)
-    .values({ ticketId, userId, updates })
-    .returning()
-    .get();
-}
-
 describe("rotas de usuários", () => {
   let app: ReturnType<typeof buildApp>;
 
@@ -61,6 +50,7 @@ describe("rotas de usuários", () => {
   });
 
   beforeEach(() => {
+    db.delete(ticketUpdates).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -275,6 +265,7 @@ describe("rotas de usuários", () => {
           "queue",
           "score",
           "status",
+          "updates",
           "userId",
         ]);
         expect(item.userId).toBe(user.id);
@@ -292,6 +283,7 @@ describe("rotas de usuários", () => {
             userId: user.id,
             considerations: "",
             createdAt: pending.createdAt,
+            updates: [],
             handling: null,
           },
           {
@@ -303,6 +295,7 @@ describe("rotas de usuários", () => {
             userId: user.id,
             considerations: "",
             createdAt: inProgress.createdAt,
+            updates: [],
             handling: null,
           },
           {
@@ -314,6 +307,7 @@ describe("rotas de usuários", () => {
             userId: user.id,
             considerations: "",
             createdAt: finished.createdAt,
+            updates: [],
             handling: null,
           },
         ]),
@@ -350,11 +344,17 @@ describe("rotas de usuários", () => {
           userId: creator.id,
           considerations: "",
           createdAt: ticket.createdAt,
+          updates: [
+            expect.objectContaining({
+              ticketId: ticket.id,
+              userId: handlerUser.id,
+              message: "Primeiro andamento",
+            }),
+          ],
           handling: {
             id: handler.id,
             ticketId: ticket.id,
             userId: handlerUser.id,
-            updates: "Primeiro andamento",
             createdAt: handler.createdAt,
             updatedAt: handler.updatedAt,
           },
@@ -371,11 +371,13 @@ describe("rotas de usuários", () => {
       const handledForCreator = creatorBody.find(
         (item: { id: string }) => item.id === ticket.id,
       );
+      expect(messagesOf(handledForCreator.updates)).toEqual([
+        "Primeiro andamento",
+      ]);
       expect(handledForCreator.handling).toEqual({
         id: handler.id,
         ticketId: ticket.id,
         userId: handlerUser.id,
-        updates: "Primeiro andamento",
         createdAt: handler.createdAt,
         updatedAt: handler.updatedAt,
       });
@@ -408,11 +410,11 @@ describe("rotas de usuários", () => {
         id: ticket.id,
         userId: user.id,
         status: "EM ANDAMENTO",
+        updates: [expect.objectContaining({ message: "Atendendo" })],
         handling: {
           id: handler.id,
           ticketId: ticket.id,
           userId: user.id,
-          updates: "Atendendo",
         },
       });
     });

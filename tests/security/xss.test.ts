@@ -20,13 +20,14 @@ vi.mock("../../src/ai/triage-agent.js", () => ({
 
 import { buildApp } from "../../src/app.js";
 import { db, sqlite } from "../../src/db/client.js";
-import { ticketHandlers, tickets, triageJobs, users } from "../../src/db/schema.js";
+import { ticketHandlers, tickets, ticketUpdates, triageJobs, users } from "../../src/db/schema.js";
 import { mockRegisterTicket, processTriageQueue } from "../helpers/triage-mock.js";
 import {
   expectSecurityHeaders,
   nextRemoteAddress,
   SEED_USER_ID,
 } from "./helpers.js";
+import { insertHandler, messagesOf, storedUpdates } from "../helpers/ticket-updates.js";
 
 // A API é um backend JSON: não há renderização HTML nem sanitização destrutiva
 // dos dados. Os payloads XSS devem ser persistidos e retornados literalmente
@@ -50,13 +51,7 @@ function setupInProgress(updates = "") {
     .returning()
     .get();
 
-  db.insert(ticketHandlers)
-    .values({
-      ticketId: ticket.id,
-      userId: SEED_USER_ID,
-      updates,
-    })
-    .run();
+  insertHandler(ticket.id, SEED_USER_ID, updates);
 
   return ticket;
 }
@@ -73,6 +68,7 @@ describe("XSS armazenado em campos JSON", () => {
   beforeEach(() => {
     triageAndRegisterTicketMock.mockReset();
     db.delete(triageJobs).run();
+    db.delete(ticketUpdates).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -169,14 +165,9 @@ describe("XSS armazenado em campos JSON", () => {
       expect(response.statusCode).toBe(200);
       expectSecurityHeaders(response);
       expect(response.headers["content-type"]).not.toContain("text/html");
-      expect(response.json().handler.updates).toBe(payload);
+      expect(messagesOf(response.json().ticket.updates)).toEqual([payload]);
 
-      const persisted = db
-        .select()
-        .from(ticketHandlers)
-        .where(eq(ticketHandlers.ticketId, ticket.id))
-        .get();
-      expect(persisted!.updates).toBe(payload);
+      expect(messagesOf(storedUpdates(ticket.id))).toEqual([payload]);
 
       const ticketsResponse = await app.inject({
         method: "GET",
@@ -185,7 +176,7 @@ describe("XSS armazenado em campos JSON", () => {
       });
       expect(ticketsResponse.statusCode).toBe(200);
       expectSecurityHeaders(ticketsResponse);
-      expect(ticketsResponse.json()[0].handling.updates).toBe(payload);
+      expect(messagesOf(ticketsResponse.json()[0].updates)).toEqual([payload]);
     },
   );
 });

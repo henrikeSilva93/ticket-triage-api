@@ -57,6 +57,13 @@
       "when": 1798567882937,
       "tag": "0007_add_triage_jobs",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1798570891097,
+      "tag": "0008_add_ticket_updates",
+      "breakpoints": true
     }
   ]
 }

@@ -57,9 +57,11 @@ Status do ticket: `PENDENTE` → `EM ANDAMENTO` (claim) → `FINALIZADO` (finish
 
 - `claim`: exige fila `HUMANO`, status `PENDENTE` e nenhum atendente.
 - `updates` e `finish`: só o atendente atual (`403` para outros) e só em `EM ANDAMENTO`.
-- Cada `update` é uma única linha, acrescentada a `ticket_handlers.updates` com `\n`; o acumulado vai até 20.000 caracteres.
+- Cada `update` é uma única linha e vira um registro em `ticket_updates`, com autor e data. A soma das mensagens de um ticket vai até 20.000 caracteres.
 
 ## Endpoints
+
+Todo ticket retornado traz `updates`: array de `{ id, ticketId, userId, message, createdAt }`, do mais antigo para o mais novo, ou `[]`. Ao criar uma rota que devolve tickets, use `withUpdates` (`src/services/ticket-updates.ts`).
 
 | Rota | Sucesso | Observações |
 | --- | --- | --- |
@@ -85,6 +87,7 @@ O schema completo está em `src/db/schema.ts`.
 - `users`: e-mail único. A migration `0005` cria o usuário seed `c0000000-0000-4000-8000-000000000001`.
 - `tickets`: pertence a um criador; `CHECK` limita `queue` a `HUMANO`/`IA`. Não existe tabela de filas, de propósito: o conjunto é fixo e derivado do score.
 - `ticket_handlers`: no máximo um atendimento por ticket (`ticket_id` único).
+- `ticket_updates`: andamentos dos tickets, um por linha. A migration `0008` copiou os textos antigos de `ticket_handlers.updates` e removeu essa coluna; nesses registros, a data é a da última atualização do atendimento.
 - `triage_jobs`: fila persistente. `next_run_at` e `locked_until` são epoch em ms; `last_error` guarda só um código, sem detalhes do provedor.
 - `example_items`: legado, sem uso.
 
@@ -102,7 +105,7 @@ IDs são UUID gerados na aplicação. SQLite não impõe `text(n)`: tamanhos pre
 
 - `vitest.config.ts` força `DATABASE_URL=:memory:`, com um banco por arquivo de teste. Aplique `migrate(db, { migrationsFolder: "./drizzle" })` no `beforeAll`; o schema testado vem das migrations.
 - Nunca chame o Gemini real: mocke `triageAndRegisterTicket` com `vi.mock`. Para persistir tickets, use `mockRegisterTicket` e, após o `POST`, `await processTriageQueue()` (`tests/helpers/triage-mock.ts`).
-- Ao limpar o banco, apague `triage_jobs` e `tickets` antes de `users`.
+- Ao limpar o banco, apague `ticket_updates` e `ticket_handlers` antes de `tickets`, e `triage_jobs` e `tickets` antes de `users`.
 - Use `nextRemoteAddress()` (`tests/security/helpers.ts`) para não esbarrar no rate limit.
 - `tests/workers/concurrency.test.ts` usa processos reais disputando o mesmo arquivo SQLite.
 - Mudanças em headers, limites, validação ou prompt exigem atualizar `tests/security/`.
