@@ -10,18 +10,18 @@ import {
   vi,
 } from "vitest";
 
-const { triageTicketMock } = vi.hoisted(() => ({
-  triageTicketMock: vi.fn(),
+const { triageAndRegisterTicketMock } = vi.hoisted(() => ({
+  triageAndRegisterTicketMock: vi.fn(),
 }));
 
 vi.mock("../../src/ai/triage-agent.js", () => ({
-  triageTicket: triageTicketMock,
-  getTicketQueue: (score: number) => (score >= 51 ? "HUMANO" : "IA"),
+  triageAndRegisterTicket: triageAndRegisterTicketMock,
 }));
 
 import { buildApp } from "../../src/app.js";
 import { db, sqlite } from "../../src/db/client.js";
 import { ticketHandlers, tickets, users } from "../../src/db/schema.js";
+import { mockRegisterTicket } from "../helpers/triage-mock.js";
 import { nextRemoteAddress, SEED_USER_ID } from "./helpers.js";
 
 function setupInProgress(updates = "") {
@@ -69,7 +69,7 @@ describe("validação de entrada nas rotas", () => {
   });
 
   beforeEach(() => {
-    triageTicketMock.mockReset();
+    triageAndRegisterTicketMock.mockReset();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -171,18 +171,13 @@ describe("validação de entrada nas rotas", () => {
       expect(body.details.fieldErrors[field]).toBeDefined();
       expect(body.details.fieldErrors[field].length).toBeGreaterThan(0);
 
-      expect(triageTicketMock).not.toHaveBeenCalled();
+      expect(triageAndRegisterTicketMock).not.toHaveBeenCalled();
       expect(db.select().from(tickets).all()).toHaveLength(0);
     });
 
     it("aceita text com LF, TAB e CR (permitidos para texto multilinha)", async () => {
       const text = "Linha 1\nLinha 2\tTab\rCR";
-      triageTicketMock.mockResolvedValueOnce({
-        score: 10,
-        summary: "Chamado simples",
-        criticality: "POUCO_CRITICO",
-        queue: "IA",
-      });
+      mockRegisterTicket(triageAndRegisterTicketMock, 10);
 
       const response = await app.inject({
         method: "POST",
@@ -192,7 +187,10 @@ describe("validação de entrada nas rotas", () => {
       });
 
       expect(response.statusCode).toBe(201);
-      expect(triageTicketMock).toHaveBeenCalledWith(text);
+      expect(triageAndRegisterTicketMock).toHaveBeenCalledWith(
+        text,
+        SEED_USER_ID,
+      );
       const rows = db.select().from(tickets).all();
       expect(rows).toHaveLength(1);
       expect(rows[0]!.message).toBe(text);
@@ -200,12 +198,7 @@ describe("validação de entrada nas rotas", () => {
 
     it("aceita text com exatamente 1000 caracteres", async () => {
       const text = "t".repeat(1000);
-      triageTicketMock.mockResolvedValueOnce({
-        score: 20,
-        summary: "Chamado no limite",
-        criticality: "POUCO_CRITICO",
-        queue: "IA",
-      });
+      mockRegisterTicket(triageAndRegisterTicketMock, 20);
 
       const response = await app.inject({
         method: "POST",
@@ -215,7 +208,10 @@ describe("validação de entrada nas rotas", () => {
       });
 
       expect(response.statusCode).toBe(201);
-      expect(triageTicketMock).toHaveBeenCalledWith(text);
+      expect(triageAndRegisterTicketMock).toHaveBeenCalledWith(
+        text,
+        SEED_USER_ID,
+      );
       expect(db.select().from(tickets).all()[0]!.message).toHaveLength(1000);
     });
   });

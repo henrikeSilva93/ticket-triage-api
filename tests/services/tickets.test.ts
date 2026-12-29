@@ -7,27 +7,16 @@ import {
   describe,
   expect,
   it,
-  vi,
 } from "vitest";
-
-const { triageTicketMock } = vi.hoisted(() => ({
-  triageTicketMock: vi.fn(),
-}));
-
-vi.mock("../../src/ai/triage-agent.js", () => ({
-  triageTicket: triageTicketMock,
-  getTicketQueue: (score: number) => (score >= 51 ? "HUMANO" : "IA"),
-}));
-
 import { db, sqlite } from "../../src/db/client.js";
 import { ticketHandlers, tickets, users } from "../../src/db/schema.js";
 import {
   addTicketUpdate,
   claimTicket,
-  createTicket,
   finishTicket,
   listTickets,
   listTicketsByQueue,
+  registerTicket,
 } from "../../src/services/tickets.js";
 
 const SEED_USER_ID = "c0000000-0000-4000-8000-000000000001";
@@ -75,7 +64,6 @@ describe("services/tickets", () => {
   });
 
   beforeEach(() => {
-    triageTicketMock.mockReset();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -85,54 +73,42 @@ describe("services/tickets", () => {
     sqlite.close();
   });
 
-  describe("createTicket", () => {
-    it("cria ticket PENDENTE com fila derivada do score", async () => {
-      triageTicketMock.mockResolvedValueOnce({
-        score: 80,
-        summary: "Servidor fora do ar",
-        criticality: "MUITO_CRITICO",
-        queue: "HUMANO",
-      });
+  describe("registerTicket", () => {
+    it.each([
+      [80, "HUMANO"],
+      [50, "IA"],
+    ] as const)(
+      "cria ticket PENDENTE com fila %s derivada do score %s e considerações",
+      (score, expectedQueue) => {
+        const result = registerTicket({
+          message: "Servidor caiu",
+          userId: SEED_USER_ID,
+          score,
+          considerations: "Impacto alto no atendimento",
+        });
 
-      const result = await createTicket("Servidor caiu", SEED_USER_ID);
+        expect(result.ok).toBe(true);
+        if (!result.ok) return;
+        expect(result.data).toMatchObject({
+          message: "Servidor caiu",
+          status: "PENDENTE",
+          score,
+          queue: expectedQueue,
+          userId: SEED_USER_ID,
+          considerations: "Impacto alto no atendimento",
+        });
+      },
+    );
 
-      expect(result.ok).toBe(true);
-      if (!result.ok) return;
-      expect(result.data).toMatchObject({
+    it("retorna USER_NOT_FOUND sem persistir", () => {
+      const result = registerTicket({
         message: "Servidor caiu",
-        status: "PENDENTE",
+        userId: MISSING_ID,
         score: 80,
-        queue: "HUMANO",
-        userId: SEED_USER_ID,
+        considerations: "Considerações",
       });
-    });
-
-    it("retorna USER_NOT_FOUND sem chamar a IA", async () => {
-      const result = await createTicket("Servidor caiu", MISSING_ID);
 
       expect(result).toEqual({ ok: false, error: "USER_NOT_FOUND" });
-      expect(triageTicketMock).not.toHaveBeenCalled();
-    });
-
-    it("mapeia falha da IA para AI_UNAVAILABLE sem persistir", async () => {
-      triageTicketMock.mockRejectedValueOnce(new Error("erro interno"));
-
-      const result = await createTicket("Servidor caiu", SEED_USER_ID);
-
-      expect(result).toEqual({ ok: false, error: "AI_UNAVAILABLE" });
-      expect(db.select().from(tickets).all()).toHaveLength(0);
-    });
-
-    it("mapeia timeout da IA para AI_TIMEOUT sem persistir", async () => {
-      triageTicketMock.mockRejectedValueOnce(
-        new Error("erro", {
-          cause: Object.assign(new Error("timeout"), { name: "TimeoutError" }),
-        }),
-      );
-
-      const result = await createTicket("Servidor caiu", SEED_USER_ID);
-
-      expect(result).toEqual({ ok: false, error: "AI_TIMEOUT" });
       expect(db.select().from(tickets).all()).toHaveLength(0);
     });
   });

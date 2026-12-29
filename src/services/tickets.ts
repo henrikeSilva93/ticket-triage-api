@@ -1,9 +1,4 @@
 import { asc, desc, eq, sql } from "drizzle-orm";
-import {
-  getTicketQueue,
-  triageTicket,
-  type TicketTriage,
-} from "../ai/triage-agent.js";
 import { db } from "../db/client.js";
 import {
   ticketHandlers,
@@ -20,25 +15,7 @@ import {
   type ServiceResult,
   type TicketServiceErrorCode,
 } from "./result.js";
-
-export type TicketLogger = {
-  warn: (obj: object, msg: string) => void;
-  error: (obj: object, msg: string) => void;
-};
-
-function isTimeoutError(error: unknown, depth = 0): boolean {
-  if (depth > 5 || typeof error !== "object" || error === null) {
-    return false;
-  }
-
-  const { name, cause } = error as { name?: unknown; cause?: unknown };
-
-  if (name === "TimeoutError" || name === "AbortError") {
-    return true;
-  }
-
-  return isTimeoutError(cause, depth + 1);
-}
+import { getTicketQueue } from "./ticket-rules.js";
 
 export function listTickets(): Ticket[] {
   return db.select().from(tickets).all();
@@ -53,38 +30,33 @@ export function listTicketsByQueue(queue: QueueType): Ticket[] {
     .all();
 }
 
-export async function createTicket(
-  text: string,
-  userId: string,
-  logger?: TicketLogger,
-): Promise<ServiceResult<Ticket, TicketServiceErrorCode>> {
+export type RegisterTicketInput = {
+  message: string;
+  userId: string;
+  score: number;
+  considerations: string;
+};
+
+export function registerTicket({
+  message,
+  userId,
+  score,
+  considerations,
+}: RegisterTicketInput): ServiceResult<Ticket, TicketServiceErrorCode> {
   const user = db.select().from(users).where(eq(users.id, userId)).get();
 
   if (!user) {
     return fail("USER_NOT_FOUND");
   }
 
-  let triage: TicketTriage;
-
-  try {
-    triage = await triageTicket(text);
-  } catch (error) {
-    if (isTimeoutError(error)) {
-      logger?.warn({ err: error }, "Tempo esgotado na triagem com IA");
-      return fail("AI_TIMEOUT");
-    }
-
-    logger?.error({ err: error }, "Falha na triagem com IA");
-    return fail("AI_UNAVAILABLE");
-  }
-
   const ticket = db
     .insert(tickets)
     .values({
-      message: text,
+      message,
       status: "PENDENTE",
-      score: triage.score,
-      queue: getTicketQueue(triage.score),
+      score,
+      considerations,
+      queue: getTicketQueue(score),
       userId,
     })
     .returning()

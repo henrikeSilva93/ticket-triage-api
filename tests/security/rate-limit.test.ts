@@ -10,13 +10,12 @@ import {
   vi,
 } from "vitest";
 
-const { triageTicketMock } = vi.hoisted(() => ({
-  triageTicketMock: vi.fn(),
+const { triageAndRegisterTicketMock } = vi.hoisted(() => ({
+  triageAndRegisterTicketMock: vi.fn(),
 }));
 
 vi.mock("../../src/ai/triage-agent.js", () => ({
-  triageTicket: triageTicketMock,
-  getTicketQueue: (score: number) => (score >= 51 ? "HUMANO" : "IA"),
+  triageAndRegisterTicket: triageAndRegisterTicketMock,
 }));
 
 import { buildApp } from "../../src/app.js";
@@ -34,7 +33,7 @@ describe("rate limit", () => {
   });
 
   beforeEach(() => {
-    triageTicketMock.mockReset();
+    triageAndRegisterTicketMock.mockReset();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -110,7 +109,7 @@ describe("rate limit", () => {
     expect(blocked.statusCode).toBe(429);
     expect(blocked.json()).toEqual({ error: "Too Many Requests" });
     expectSecurityHeaders(blocked);
-    expect(triageTicketMock).not.toHaveBeenCalled();
+    expect(triageAndRegisterTicketMock).not.toHaveBeenCalled();
     expect(db.select().from(tickets).all()).toHaveLength(0);
 
     const otherIp = await app.inject({

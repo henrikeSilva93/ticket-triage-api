@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
+import { triageAndRegisterTicket } from "../ai/triage-agent.js";
 import { QUEUE_TYPES } from "../db/schema.js";
 import {
   DEFAULT_AI_RATE_LIMIT_MAX,
@@ -15,21 +16,33 @@ import type { TicketServiceErrorCode } from "../services/result.js";
 import {
   addTicketUpdate,
   claimTicket,
-  createTicket,
   finishTicket,
   listTickets,
   listTicketsByQueue,
 } from "../services/tickets.js";
+import { getUserById } from "../services/users.js";
 
 const queueTypeSchema = z.enum(QUEUE_TYPES);
+
+function isTimeoutError(error: unknown, depth = 0): boolean {
+  if (depth > 5 || typeof error !== "object" || error === null) {
+    return false;
+  }
+
+  const { name, cause } = error as { name?: unknown; cause?: unknown };
+
+  if (name === "TimeoutError" || name === "AbortError") {
+    return true;
+  }
+
+  return isTimeoutError(cause, depth + 1);
+}
 
 const TICKET_ERROR_RESPONSES: Record<
   TicketServiceErrorCode,
   { statusCode: number; error: string }
 > = {
   USER_NOT_FOUND: { statusCode: 404, error: "User not found" },
-  AI_TIMEOUT: { statusCode: 504, error: "Triage service timed out" },
-  AI_UNAVAILABLE: { statusCode: 502, error: "Triage service unavailable" },
   TICKET_NOT_FOUND: { statusCode: 404, error: "Ticket not found" },
   TICKET_NOT_IN_HUMAN_QUEUE: {
     statusCode: 409,
@@ -95,15 +108,24 @@ export const ticketsRoutes: FastifyPluginAsync = async (app) => {
         });
       }
 
-      const result = await createTicket(
-        parsed.data.text,
-        parsed.data.userId,
-        request.log,
-      );
+      const user = getUserById(parsed.data.userId);
 
-      if (!result.ok) {
-        const { statusCode, error } = TICKET_ERROR_RESPONSES[result.error];
-        return reply.status(statusCode).send({ error });
+      if (!user.ok) {
+        return reply.status(404).send({ error: "User not found" });
+      }
+
+      try {
+        await triageAndRegisterTicket(parsed.data.text, parsed.data.userId);
+      } catch (error) {
+        if (isTimeoutError(error)) {
+          request.log.warn({ err: error }, "Tempo esgotado na triagem com IA");
+          return reply
+            .status(504)
+            .send({ error: "Triage service timed out" });
+        }
+
+        request.log.error({ err: error }, "Falha na triagem com IA");
+        return reply.status(502).send({ error: "Triage service unavailable" });
       }
 
       return reply.status(201).send({

@@ -54,7 +54,7 @@ O checkup OWASP completo está em [`SECURITY.md`](./SECURITY.md). Resumo do que 
 O banco fica em `./data/app.db` por padrão (configurável via `DATABASE_URL` no `.env`).
 
 - Conexão: `src/db/client.ts`
-- Schema: `src/db/schema.ts` (tabelas `users`, `tickets`, `ticket_handlers` e a tabela de exemplo `example_items`)
+- Schema: `src/db/schema.ts` (tabelas `users`, `tickets` com o campo `considerations`, `ticket_handlers` e a tabela de exemplo `example_items`)
 - Config: `drizzle.config.ts`
 - Migrations geradas: `drizzle/`
 
@@ -82,6 +82,7 @@ Resposta:
     "message": "Meu computador não liga",
     "status": "PENDENTE",
     "score": 35,
+    "considerations": "Dúvida de baixa criticidade; pode ser respondida pela IA.",
     "queue": "IA",
     "userId": "uuid-do-criador",
     "createdAt": "2026-12-28 15:00:00"
@@ -103,7 +104,7 @@ curl -X POST http://localhost:3000/user \
 curl http://localhost:3000/user/<userId>/tickets
 ```
 
-`POST /tickets/add` — envia o texto para o agente de triagem, define a fila pelo `score` e salva o chamado com `status` inicial `PENDENTE` e o `userId` do criador:
+`POST /tickets/add` — envia o texto para o agente de triagem; o agente entende o chamado, categoriza (`score`, `summary` e `considerations`) e registra o chamado via tool calling chamando `registerTicket` da service. A fila é derivada do `score`, e o chamado é salvo com `status` inicial `PENDENTE` e o `userId` do criador:
 
 ```bash
 curl -X POST http://localhost:3000/tickets/add \
@@ -178,15 +179,18 @@ const { text } = await generateText({
 });
 ```
 
-### Agente de triagem (exemplo)
+### Agente de triagem (tool calling)
 
-`src/ai/triage-agent.ts` contém um agente de exemplo que classifica um chamado usando `generateText` + `Output.object` do Vercel AI SDK:
+`src/ai/triage-agent.ts` contém o agente que entende o chamado, categoriza e registra o ticket via **tool calling** (`generateText` + `tool` + `stepCountIs(1)` do Vercel AI SDK). O agente é obrigado a chamar a tool `registerTicket`, que executa `registerTicket` da service e persiste `message`, `score`, `considerations`, `queue` (derivada do score) e `status: "PENDENTE"`. As `considerations` são obrigatórias para todo chamado, independentemente da fila (`HUMANO` ou `IA`):
 
 ```ts
-import { triageTicket } from "./ai/triage-agent.js";
+import { triageAndRegisterTicket } from "./ai/triage-agent.js";
 
-const result = await triageTicket("O servidor de produção caiu");
-// { score: 95, summary: "...", criticality: "MUITO_CRITICO", queue: "HUMANO" }
+const ticket = await triageAndRegisterTicket(
+  "O servidor de produção caiu",
+  "<userId>",
+);
+// { id, message, status: "PENDENTE", score: 95, considerations: "...", queue: "HUMANO", userId, createdAt }
 ```
 
 Faixas de criticidade e fila derivada do score:
@@ -226,6 +230,7 @@ O arquivo `api.http` na raiz do projeto contém requisições prontas para testa
 │   │   └── validation.ts   # schemas Zod de entrada
 │   ├── services/
 │   │   ├── result.ts       # ServiceResult e códigos de erro de domínio
+│   │   ├── ticket-rules.ts # faixas de criticidade e fila derivada do score
 │   │   ├── tickets.ts      # regras de negócio de tickets e atendimento
 │   │   └── users.ts        # regras de negócio de usuários
 │   └── routes/

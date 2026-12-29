@@ -10,13 +10,12 @@ import {
   vi,
 } from "vitest";
 
-const { triageTicketMock } = vi.hoisted(() => ({
-  triageTicketMock: vi.fn(),
+const { triageAndRegisterTicketMock } = vi.hoisted(() => ({
+  triageAndRegisterTicketMock: vi.fn(),
 }));
 
 vi.mock("../../src/ai/triage-agent.js", () => ({
-  triageTicket: triageTicketMock,
-  getTicketQueue: (score: number) => (score >= 51 ? "HUMANO" : "IA"),
+  triageAndRegisterTicket: triageAndRegisterTicketMock,
 }));
 
 import { buildApp } from "../../src/app.js";
@@ -40,7 +39,7 @@ describe("erros do serviço de triagem em POST /tickets/add", () => {
   });
 
   beforeEach(() => {
-    triageTicketMock.mockReset();
+    triageAndRegisterTicketMock.mockReset();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -57,7 +56,7 @@ describe("erros do serviço de triagem em POST /tickets/add", () => {
   ])(
     "retorna 502 Triage service unavailable sem vazar mensagem quando o agente rejeita com %s",
     async (_label, buildError) => {
-      triageTicketMock.mockRejectedValueOnce(buildError());
+      triageAndRegisterTicketMock.mockRejectedValueOnce(buildError());
 
       const response = await app.inject({
         method: "POST",
@@ -71,7 +70,7 @@ describe("erros do serviço de triagem em POST /tickets/add", () => {
       expect(response.body).not.toContain(SECRET);
       expectSecurityHeaders(response);
 
-      expect(triageTicketMock).toHaveBeenCalledTimes(1);
+      expect(triageAndRegisterTicketMock).toHaveBeenCalledTimes(1);
       expect(db.select().from(tickets).all()).toHaveLength(0);
       expect(db.select().from(ticketHandlers).all()).toHaveLength(0);
     },
@@ -105,7 +104,7 @@ describe("erros do serviço de triagem em POST /tickets/add", () => {
   ])(
     "retorna 504 Triage service timed out sem vazar mensagem quando o agente rejeita com %s",
     async (_label, buildError) => {
-      triageTicketMock.mockRejectedValueOnce(buildError());
+      triageAndRegisterTicketMock.mockRejectedValueOnce(buildError());
 
       const response = await app.inject({
         method: "POST",
@@ -119,7 +118,7 @@ describe("erros do serviço de triagem em POST /tickets/add", () => {
       expect(response.body).not.toContain(SECRET);
       expectSecurityHeaders(response);
 
-      expect(triageTicketMock).toHaveBeenCalledTimes(1);
+      expect(triageAndRegisterTicketMock).toHaveBeenCalledTimes(1);
       expect(db.select().from(tickets).all()).toHaveLength(0);
       expect(db.select().from(ticketHandlers).all()).toHaveLength(0);
     },

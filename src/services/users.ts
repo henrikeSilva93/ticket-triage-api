@@ -95,6 +95,7 @@ export function listUserTickets(
       message: tickets.message,
       status: tickets.status,
       score: tickets.score,
+      considerations: tickets.considerations,
       queue: tickets.queue,
       userId: tickets.userId,
       createdAt: tickets.createdAt,

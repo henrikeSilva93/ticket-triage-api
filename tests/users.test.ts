@@ -267,6 +267,7 @@ describe("rotas de usuários", () => {
 
       for (const item of body) {
         expect(Object.keys(item).sort()).toEqual([
+          "considerations",
           "createdAt",
           "handling",
           "id",
@@ -289,6 +290,7 @@ describe("rotas de usuários", () => {
             score: 10,
             queue: "IA",
             userId: user.id,
+            considerations: "",
             createdAt: pending.createdAt,
             handling: null,
           },
@@ -299,6 +301,7 @@ describe("rotas de usuários", () => {
             score: 60,
             queue: "HUMANO",
             userId: user.id,
+            considerations: "",
             createdAt: inProgress.createdAt,
             handling: null,
           },
@@ -309,6 +312,7 @@ describe("rotas de usuários", () => {
             score: 90,
             queue: "HUMANO",
             userId: user.id,
+            considerations: "",
             createdAt: finished.createdAt,
             handling: null,
           },
@@ -344,6 +348,7 @@ describe("rotas de usuários", () => {
           score: 60,
           queue: "HUMANO",
           userId: creator.id,
+          considerations: "",
           createdAt: ticket.createdAt,
           handling: {
             id: handler.id,

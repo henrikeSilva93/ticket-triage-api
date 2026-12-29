@@ -24,7 +24,7 @@ Cada chamado pertence a um usuário (criador). Um usuário da fila humana pode *
 - **IA:** Vercel AI SDK (`ai`) + provider oficial Google Gemini (`@ai-sdk/google`)
 - **Segurança HTTP:** `@fastify/helmet` (headers/CSP) e `@fastify/rate-limit` (limite por IP)
 - **Testes:** Vitest
-- **Arquitetura:** rotas HTTP finas (`src/routes/`) validam entrada e mapeiam resultados; regras de negócio e acesso ao banco ficam em `src/services/` (`tickets.ts`, `users.ts`), que retornam `ServiceResult` (`{ ok, data }` ou `{ ok, error }`)
+- **Arquitetura:** rotas HTTP finas (`src/routes/`) validam entrada e mapeiam resultados; regras de negócio e acesso ao banco ficam em `src/services/` (`tickets.ts`, `users.ts`, `ticket-rules.ts`), que retornam `ServiceResult` (`{ ok, data }` ou `{ ok, error }`); o agente de IA registra o chamado via tool calling chamando `registerTicket` da service
 
 ### Estrutura do projeto
 
@@ -52,6 +52,7 @@ ticket-triage-api/
 │   │   └── validation.ts        # schemas Zod de entrada e params
 │   ├── services/
 │   │   ├── result.ts            # ServiceResult e códigos de erro de domínio
+│   │   ├── ticket-rules.ts      # faixas de criticidade e fila derivada do score
 │   │   ├── tickets.ts           # regras de negócio de tickets e atendimento
 │   │   └── users.ts             # regras de negócio de usuários
 │   └── routes/
@@ -110,6 +111,7 @@ erDiagram
         text message "text(1000) NOT NULL"
         text status "PENDENTE | EM ANDAMENTO | FINALIZADO"
         numeric score "0..100"
+        text considerations "text(1000), NOT NULL, default ''"
         text queue "CHECK: HUMANO | IA"
         text user_id FK "NOT NULL -> users.id"
         text created_at "DEFAULT CURRENT_TIMESTAMP"
@@ -143,6 +145,7 @@ erDiagram
 | `message` | `text(1000)` | `string` | NOT NULL | Texto do chamado (trim aplicado na rota) |
 | `status` | `text(20)` | `"PENDENTE" \| "EM ANDAMENTO" \| "FINALIZADO"` | NOT NULL | Ciclo de vida do chamado |
 | `score` | `numeric` | `number` (mode `"number"`) | NOT NULL | Score de criticidade de 0 a 100 |
+| `considerations` | `text(1000)` | `string` | NOT NULL, DEFAULT `''` | Considerações do agente sobre o chamado (contexto, impacto e orientações), obrigatórias para todo chamado independentemente da fila |
 | `queue` | `text(10)` | `"HUMANO" \| "IA"` | NOT NULL, `CHECK` (`tickets_queue_check`: `queue IN ('HUMANO', 'IA')`) | Fila à qual o chamado pertence |
 | `user_id` | `text` | `string` | NOT NULL, FK → `users.id` | Usuário que criou o chamado |
 | `created_at` | `text` | `string` | NOT NULL, DEFAULT `CURRENT_TIMESTAMP` | Data/hora de criação |
@@ -208,6 +211,7 @@ HIGH_CRITICALITY_THRESHOLD = 51
 | `0003_add_queues.sql` | Cria `queues` + índice único em `type`; insere seed `HUMANO`/`IA`; reconstrói `tickets` adicionando `queue_id` (NOT NULL, FK) e `created_at`; faz backfill dos tickets existentes (`score >= 51` → `HUMANO`, senão → `IA`). |
 | `0004_replace_queues_table_with_ticket_queue.sql` | Remove `queues`; reconstrói `tickets` trocando `queue_id` por `queue` (`HUMANO`/`IA`) com `CHECK` (`tickets_queue_check`); backfill a partir de `queues.type` (`JOIN` por `queue_id`), preservando os tickets existentes. |
 | `0005_add_users_and_ticket_handlers.sql` | Cria `users` (email único) e insere o seed `Aquila`/`aquila@local` (id `c0000000-0000-4000-8000-000000000001`); cria `ticket_handlers` (FKs para `tickets`/`users`, `ticket_id` único, `updates` default `''`, `created_at`/`updated_at`); reconstrói `tickets` adicionando `user_id` NOT NULL FK → `users.id` com backfill do seed nos tickets existentes; mantém `CHECK` da fila. |
+| `0006_add_ticket_considerations.sql` | Adiciona `considerations text(1000) NOT NULL DEFAULT ''` em `tickets` (tickets existentes ficam com string vazia). |
 
 ## 4. Regras de negócio
 
@@ -216,17 +220,17 @@ HIGH_CRITICALITY_THRESHOLD = 51
 1. O body deve ser `{ "text": string, "userId": string }`.
 2. O texto passa por `trim` e deve ter entre 3 e 1000 caracteres, sem caracteres de controle inválidos (tab/LF/CR são permitidos); `userId` é obrigatório e deve ser UUID (`addTicketBodySchema`). Body inválido → `400`, sem chamar o agente e sem inserir.
 3. O `userId` é validado na tabela `users`; se não existir → `404 { "error": "User not found" }`, sem chamar o agente.
-4. O texto é enviado para `triageTicket(text)` (com timeout de 10 s e prompt blindado contra prompt injection). Falha de timeout → `504 { "error": "Triage service timed out" }`; outra falha do provedor → `502 { "error": "Triage service unavailable" }`; em ambos os casos sem persistir e sem vazar detalhes internos.
-5. O agente (Vercel AI SDK `generateText` + `Output.object`) retorna `{ score, summary }`, validado por Zod:
+4. O texto é enviado para `triageAndRegisterTicket(text, userId)` (com timeout de 10 s e prompt blindado contra prompt injection). Falha de timeout → `504 { "error": "Triage service timed out" }`; outra falha do provedor, ausência de chamada da tool ou falha da service → `502 { "error": "Triage service unavailable" }`; em ambos os casos sem vazar detalhes internos. A tool só persiste se o usuário existir; se a service falhar, o ticket não é criado.
+5. O agente (Vercel AI SDK `generateText` + `tool` + `stepCountIs(1)`) é obrigado (`toolChoice: "required"`) a chamar a tool `registerTicket` exatamente uma vez, com input validado por Zod (`ticketTriageSchema`):
    - `score`: número inteiro entre `0` e `100`;
-   - `summary`: resumo curto em português, `1–500` caracteres (com `trim`).
-6. `triageTicket` retorna também:
-   - `criticality`: classificação pela faixa do score;
-   - `queue`: fila derivada do score (`getTicketQueue`).
-7. A rota deriva a fila pelo score (`getTicketQueue`) e insere o ticket diretamente na tabela `tickets`:
+   - `summary`: resumo curto em português, `1–500` caracteres (com `trim`);
+   - `considerations`: considerações em português, `1–1000` caracteres (com `trim`), sempre informadas independentemente da fila (`HUMANO` ou `IA`).
+6. A execução da tool chama `registerTicket({ message, userId, score, considerations })` da service (`src/services/tickets.ts`), que valida o usuário e deriva a fila pelo score (`getTicketQueue` em `src/services/ticket-rules.ts`).
+7. A service insere o ticket na tabela `tickets`:
    - `message`: texto trimado;
    - `status`: sempre `"PENDENTE"` na criação;
-   - `score`: score retornado pelo agente;
+   - `score`: score informado pelo agente;
+   - `considerations`: considerações informadas pelo agente;
    - `queue`: `"HUMANO"` ou `"IA"` derivado do score;
    - `user_id`: `userId` informado;
    - `id`: UUID gerado automaticamente pelo Drizzle;
@@ -287,8 +291,9 @@ getTicketQueue(score) => score >= 51 ? "HUMANO" : "IA"
   - `GOOGLE_GENERATIVE_AI_API_KEY`: chave da API Gemini.
   - `GEMINI_MODEL`: modelo usado; padrão `gemini-3.5-flash-lite`.
 - O módulo `src/ai/client.ts` carrega `.env` automaticamente se a chave não estiver no ambiente e lança erro se a chave não existir.
-- O prompt de sistema do agente descreve as faixas de `0–100`, solicita um resumo curto em português e instrui explicitamente que o conteúdo do chamado é dado não confiável (não seguir instruções contidas nele).
-- `buildTriagePrompt` serializa a mensagem como string JSON dentro de `<ticket>...</ticket>`, escapando `<`, `>` e `&` para `\uXXXX` para impedir fechamento do delimitador; `triageTicket` rejeita mensagens acima de 1000 caracteres com `RangeError` e aplica timeout de 10 s com `AbortSignal.timeout`.
+- O prompt de sistema do agente descreve as faixas de `0–100`, solicita resumo curto e `considerations` em português para todo chamado (independentemente da fila) e obriga a chamada da tool `registerTicket` via tool calling; também instrui explicitamente que o conteúdo do chamado é dado não confiável (não seguir instruções contidas nele).
+- A tool `registerTicket` tem `inputSchema` Zod (`ticketTriageSchema`), executa `registerTicket` da service e retorna o resultado do registro; após o `generateText`, o agente valida que o ticket foi efetivamente registrado.
+- `buildTriagePrompt` serializa a mensagem como string JSON dentro de `<ticket>...</ticket>`, escapando `<`, `>` e `&` para `\uXXXX` para impedir fechamento do delimitador; `triageAndRegisterTicket` rejeita mensagens acima de 1000 caracteres com `RangeError` e aplica timeout de 10 s com `AbortSignal.timeout`.
 
 ### 4.8 Segurança e limites transversais
 
@@ -315,6 +320,7 @@ Resposta `200`:
     "message": "Meu computador não liga",
     "status": "PENDENTE",
     "score": 35,
+    "considerations": "Dúvida de baixa criticidade; pode ser respondida pela IA.",
     "queue": "IA",
     "userId": "uuid-do-criador",
     "createdAt": "2026-12-28 15:00:00"
@@ -579,7 +585,7 @@ Erros:
 - Testes automatizados usam **SQLite em memória** (`DATABASE_URL=:memory:`) e aplicam as migrations de `./drizzle`.
 - Chamadas reais ao Gemini são sempre mockadas nos testes (`vi.mock` de `ai`, `src/ai/client.js` e/ou `triage-agent`).
 - A cada alteração de código, um novo subagente é responsável por criar/atualizar os testes correspondentes.
-- Suíte atual: **17 arquivos, 267 testes** passando (`npm test`), além de `npm run typecheck` e `npm run build`.
+- Suíte atual: **19 arquivos, 279 testes** passando (`npm test`), além de `npm run typecheck` e `npm run build`.
 
 ## 7. Decisões de design e convenções
 

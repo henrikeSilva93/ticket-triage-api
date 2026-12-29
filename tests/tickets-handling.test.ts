@@ -10,18 +10,18 @@ import {
   vi,
 } from "vitest";
 
-const { triageTicketMock } = vi.hoisted(() => ({
-  triageTicketMock: vi.fn(),
+const { triageAndRegisterTicketMock } = vi.hoisted(() => ({
+  triageAndRegisterTicketMock: vi.fn(),
 }));
 
 vi.mock("../src/ai/triage-agent.js", () => ({
-  triageTicket: triageTicketMock,
-  getTicketQueue: (score: number) => (score >= 51 ? "HUMANO" : "IA"),
+  triageAndRegisterTicket: triageAndRegisterTicketMock,
 }));
 
 import { buildApp } from "../src/app.js";
 import { db, sqlite } from "../src/db/client.js";
 import { ticketHandlers, tickets, users } from "../src/db/schema.js";
+import { mockRegisterTicket } from "./helpers/triage-mock.js";
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -115,7 +115,7 @@ describe("rotas de atendimento de tickets", () => {
   });
 
   beforeEach(() => {
-    triageTicketMock.mockReset();
+    triageAndRegisterTicketMock.mockReset();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -730,12 +730,11 @@ describe("rotas de atendimento de tickets", () => {
         "atendente-ciclo@example.com",
       );
 
-      triageTicketMock.mockResolvedValueOnce({
-        score: 75,
-        summary: "Sistema crítico fora do ar",
-        criticality: "CRITICO",
-        queue: "HUMANO",
-      });
+      mockRegisterTicket(
+        triageAndRegisterTicketMock,
+        75,
+        "Servidor crítico requer atenção imediata",
+      );
 
       const addResponse = await app.inject({
         method: "POST",
@@ -751,9 +750,10 @@ describe("rotas de atendimento de tickets", () => {
         status: "CRIADO",
         text: "Chamado criado com sucesso",
       });
-      expect(triageTicketMock).toHaveBeenCalledTimes(1);
-      expect(triageTicketMock).toHaveBeenCalledWith(
+      expect(triageAndRegisterTicketMock).toHaveBeenCalledTimes(1);
+      expect(triageAndRegisterTicketMock).toHaveBeenCalledWith(
         "Servidor crítico fora do ar",
+        creator.id,
       );
 
       const createdRows = db.select().from(tickets).all();
@@ -765,6 +765,7 @@ describe("rotas de atendimento de tickets", () => {
         score: 75,
         queue: "HUMANO",
         userId: creator.id,
+        considerations: "Servidor crítico requer atenção imediata",
       });
       expect(created.id).toMatch(UUID_REGEX);
       expect(created.createdAt).toMatch(TIMESTAMP_REGEX);
@@ -773,6 +774,7 @@ describe("rotas de atendimento de tickets", () => {
         id: created.id,
         message: created.message,
         score: created.score,
+        considerations: created.considerations,
         queue: created.queue,
         userId: created.userId,
         createdAt: created.createdAt,

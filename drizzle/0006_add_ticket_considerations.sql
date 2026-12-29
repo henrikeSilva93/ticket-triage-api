@@ -1,0 +1,1 @@
+ALTER TABLE `tickets` ADD `considerations` text(1000) DEFAULT '' NOT NULL;

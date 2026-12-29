@@ -79,6 +79,7 @@ describe("schema/migration da tabela tickets", () => {
       "queue",
       "user_id",
       "created_at",
+      "considerations",
     ]);
     expect(columns.map((column) => column.name)).not.toContain("queue_id");
 

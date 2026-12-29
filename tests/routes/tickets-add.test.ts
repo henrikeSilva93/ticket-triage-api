@@ -9,18 +9,18 @@ import {
   vi,
 } from "vitest";
 
-const { triageTicketMock } = vi.hoisted(() => ({
-  triageTicketMock: vi.fn(),
+const { triageAndRegisterTicketMock } = vi.hoisted(() => ({
+  triageAndRegisterTicketMock: vi.fn(),
 }));
 
 vi.mock("../../src/ai/triage-agent.js", () => ({
-  triageTicket: triageTicketMock,
-  getTicketQueue: (score: number) => (score >= 51 ? "HUMANO" : "IA"),
+  triageAndRegisterTicket: triageAndRegisterTicketMock,
 }));
 
 import { buildApp } from "../../src/app.js";
 import { db, sqlite } from "../../src/db/client.js";
 import { ticketHandlers, tickets } from "../../src/db/schema.js";
+import { mockRegisterTicket } from "../helpers/triage-mock.js";
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -37,7 +37,7 @@ describe("POST /tickets/add", () => {
   });
 
   beforeEach(() => {
-    triageTicketMock.mockReset();
+    triageAndRegisterTicketMock.mockReset();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
   });
@@ -48,12 +48,7 @@ describe("POST /tickets/add", () => {
   });
 
   it("recebe um texto válido, retorna 201 e a mensagem de sucesso", async () => {
-    triageTicketMock.mockResolvedValueOnce({
-      score: 80,
-      summary: "Servidor fora do ar",
-      criticality: "MUITO_CRITICO",
-      queue: "HUMANO",
-    });
+    mockRegisterTicket(triageAndRegisterTicketMock, 80);
 
     const response = await app.inject({
       method: "POST",
@@ -69,17 +64,15 @@ describe("POST /tickets/add", () => {
       status: "CRIADO",
       text: "Chamado criado com sucesso",
     });
-    expect(triageTicketMock).toHaveBeenCalledTimes(1);
-    expect(triageTicketMock).toHaveBeenCalledWith("Meu computador não liga");
+    expect(triageAndRegisterTicketMock).toHaveBeenCalledTimes(1);
+    expect(triageAndRegisterTicketMock).toHaveBeenCalledWith(
+      "Meu computador não liga",
+      SEED_USER_ID,
+    );
   });
 
   it("persiste ticket na fila HUMANO quando o score é alto (75), com status PENDENTE, userId, UUID e createdAt", async () => {
-    triageTicketMock.mockResolvedValueOnce({
-      score: 75,
-      summary: "Sistema crítico",
-      criticality: "CRITICO",
-      queue: "HUMANO",
-    });
+    mockRegisterTicket(triageAndRegisterTicketMock, 75);
 
     const response = await app.inject({
       method: "POST",
@@ -100,6 +93,7 @@ describe("POST /tickets/add", () => {
       score: 75,
       queue: "HUMANO",
       userId: SEED_USER_ID,
+      considerations: "Considerações de teste",
     });
     expect(rows[0]).not.toHaveProperty("queueId");
     expect(rows[0]!.id).toMatch(UUID_REGEX);
@@ -108,12 +102,7 @@ describe("POST /tickets/add", () => {
   });
 
   it("persiste ticket na fila IA quando o score é baixo (26), com status PENDENTE", async () => {
-    triageTicketMock.mockResolvedValueOnce({
-      score: 26,
-      summary: "Problema simples",
-      criticality: "BAIXA_CRITICIDADE",
-      queue: "IA",
-    });
+    mockRegisterTicket(triageAndRegisterTicketMock, 26);
 
     const response = await app.inject({
       method: "POST",
@@ -134,6 +123,7 @@ describe("POST /tickets/add", () => {
       score: 26,
       queue: "IA",
       userId: SEED_USER_ID,
+      considerations: "Considerações de teste",
     });
     expect(rows[0]).not.toHaveProperty("queueId");
     expect(rows[0]!.id).toMatch(UUID_REGEX);
@@ -146,12 +136,7 @@ describe("POST /tickets/add", () => {
   ] as const)(
     "direciona score %s para a fila %s (%s)",
     async (score, expectedQueue) => {
-      triageTicketMock.mockResolvedValueOnce({
-        score,
-        summary: "Chamado de limite",
-        criticality: score >= 51 ? "CRITICO" : "BAIXA_CRITICIDADE",
-        queue: expectedQueue,
-      });
+      mockRegisterTicket(triageAndRegisterTicketMock, score);
 
       const response = await app.inject({
         method: "POST",
@@ -172,12 +157,7 @@ describe("POST /tickets/add", () => {
   );
 
   it("aplica trim no texto antes de chamar o agente e persistir", async () => {
-    triageTicketMock.mockResolvedValueOnce({
-      score: 10,
-      summary: "Sem conexão",
-      criticality: "POUCO_CRITICO",
-      queue: "IA",
-    });
+    mockRegisterTicket(triageAndRegisterTicketMock, 10);
 
     const response = await app.inject({
       method: "POST",
@@ -189,7 +169,10 @@ describe("POST /tickets/add", () => {
     });
 
     expect(response.statusCode).toBe(201);
-    expect(triageTicketMock).toHaveBeenCalledWith("Meu computador não liga");
+    expect(triageAndRegisterTicketMock).toHaveBeenCalledWith(
+      "Meu computador não liga",
+      SEED_USER_ID,
+    );
 
     const rows = db.select().from(tickets).all();
     expect(rows).toHaveLength(1);
@@ -212,7 +195,7 @@ describe("POST /tickets/add", () => {
 
     expect(response.statusCode).toBe(404);
     expect(response.json()).toEqual({ error: "User not found" });
-    expect(triageTicketMock).not.toHaveBeenCalled();
+    expect(triageAndRegisterTicketMock).not.toHaveBeenCalled();
     expect(db.select().from(tickets).all()).toHaveLength(0);
   });
 
@@ -240,7 +223,7 @@ describe("POST /tickets/add", () => {
       expect(body).toHaveProperty("error", "Invalid request body");
       expect(body).toHaveProperty("details");
 
-      expect(triageTicketMock).not.toHaveBeenCalled();
+      expect(triageAndRegisterTicketMock).not.toHaveBeenCalled();
       const rows = db.select().from(tickets).all();
       expect(rows).toHaveLength(0);
     },

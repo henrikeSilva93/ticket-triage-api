@@ -9,18 +9,18 @@ import {
   vi,
 } from "vitest";
 
-const { triageTicketMock } = vi.hoisted(() => ({
-  triageTicketMock: vi.fn(),
+const { triageAndRegisterTicketMock } = vi.hoisted(() => ({
+  triageAndRegisterTicketMock: vi.fn(),
 }));
 
 vi.mock("../src/ai/triage-agent.js", () => ({
-  triageTicket: triageTicketMock,
-  getTicketQueue: (score: number) => (score >= 51 ? "HUMANO" : "IA"),
+  triageAndRegisterTicket: triageAndRegisterTicketMock,
 }));
 
 import { buildApp } from "../src/app.js";
 import { db, sqlite } from "../src/db/client.js";
 import { ticketHandlers, tickets } from "../src/db/schema.js";
+import { mockRegisterTicket } from "./helpers/triage-mock.js";
 
 const SEED_USER_ID = "c0000000-0000-4000-8000-000000000001";
 
@@ -34,7 +34,7 @@ describe("GET /queues/:type/tickets", () => {
   });
 
   beforeEach(() => {
-    triageTicketMock.mockReset();
+    triageAndRegisterTicketMock.mockReset();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
   });
@@ -198,12 +198,7 @@ describe("GET /queues/:type/tickets", () => {
   );
 
   it("reflete na fila o ticket criado via POST /tickets/add", async () => {
-    triageTicketMock.mockResolvedValueOnce({
-      score: 75,
-      summary: "Sistema crítico",
-      criticality: "CRITICO",
-      queue: "HUMANO",
-    });
+    mockRegisterTicket(triageAndRegisterTicketMock, 75);
 
     const createResponse = await app.inject({
       method: "POST",
@@ -226,6 +221,7 @@ describe("GET /queues/:type/tickets", () => {
       score: 75,
       queue: "HUMANO",
       userId: SEED_USER_ID,
+      considerations: "Considerações de teste",
     });
     expect(body[0]).not.toHaveProperty("queueId");
     expect(typeof body[0].createdAt).toBe("string");

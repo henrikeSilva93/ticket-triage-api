@@ -53,6 +53,9 @@ export const tickets = sqliteTable(
       enum: TICKET_STATUSES,
     }).notNull(),
     score: numeric("score", { mode: "number" }).notNull(),
+    considerations: text("considerations", { length: 1000 })
+      .notNull()
+      .default(""),
     queue: text("queue", {
       length: 10,
       enum: QUEUE_TYPES,

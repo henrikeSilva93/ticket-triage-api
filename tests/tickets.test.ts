@@ -9,18 +9,18 @@ import {
   vi,
 } from "vitest";
 
-const { triageTicketMock } = vi.hoisted(() => ({
-  triageTicketMock: vi.fn(),
+const { triageAndRegisterTicketMock } = vi.hoisted(() => ({
+  triageAndRegisterTicketMock: vi.fn(),
 }));
 
 vi.mock("../src/ai/triage-agent.js", () => ({
-  triageTicket: triageTicketMock,
-  getTicketQueue: (score: number) => (score >= 51 ? "HUMANO" : "IA"),
+  triageAndRegisterTicket: triageAndRegisterTicketMock,
 }));
 
 import { buildApp } from "../src/app.js";
 import { db, sqlite } from "../src/db/client.js";
 import { ticketHandlers, tickets } from "../src/db/schema.js";
+import { mockRegisterTicket } from "./helpers/triage-mock.js";
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -37,7 +37,7 @@ describe("GET /tickets", () => {
   });
 
   beforeEach(() => {
-    triageTicketMock.mockReset();
+    triageAndRegisterTicketMock.mockReset();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
   });
@@ -120,12 +120,7 @@ describe("GET /tickets", () => {
   });
 
   it("inclui na listagem o ticket criado via POST /tickets/add com queue, userId e createdAt", async () => {
-    triageTicketMock.mockResolvedValueOnce({
-      score: 60,
-      summary: "Computador não liga",
-      criticality: "CRITICO",
-      queue: "HUMANO",
-    });
+    mockRegisterTicket(triageAndRegisterTicketMock, 60);
 
     const createResponse = await app.inject({
       method: "POST",
@@ -133,8 +128,11 @@ describe("GET /tickets", () => {
       payload: { text: "Meu computador não liga", userId: SEED_USER_ID },
     });
     expect(createResponse.statusCode).toBe(201);
-    expect(triageTicketMock).toHaveBeenCalledTimes(1);
-    expect(triageTicketMock).toHaveBeenCalledWith("Meu computador não liga");
+    expect(triageAndRegisterTicketMock).toHaveBeenCalledTimes(1);
+    expect(triageAndRegisterTicketMock).toHaveBeenCalledWith(
+      "Meu computador não liga",
+      SEED_USER_ID,
+    );
 
     const response = await app.inject({
       method: "GET",
@@ -150,6 +148,7 @@ describe("GET /tickets", () => {
       score: 60,
       queue: "HUMANO",
       userId: SEED_USER_ID,
+      considerations: "Considerações de teste",
     });
     expect(body[0]).not.toHaveProperty("queueId");
     expect(body[0].id).toMatch(UUID_REGEX);

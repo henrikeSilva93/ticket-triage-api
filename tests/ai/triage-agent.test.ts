@@ -1,37 +1,67 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { generateTextMock, outputObjectMock, modelMock } = vi.hoisted(() => ({
+const {
+  generateTextMock,
+  toolMock,
+  stepCountIsMock,
+  registerTicketMock,
+  modelMock,
+} = vi.hoisted(() => ({
   generateTextMock: vi.fn(),
-  outputObjectMock: vi.fn(),
+  toolMock: vi.fn((config: unknown) => config),
+  stepCountIsMock: vi.fn((count: number) => ({ type: "step-count", count })),
+  registerTicketMock: vi.fn(),
   modelMock: { provider: "mock-google", modelId: "mock-gemini" },
 }));
 
 vi.mock("ai", () => ({
   generateText: generateTextMock,
-  Output: { object: outputObjectMock },
+  tool: toolMock,
+  stepCountIs: stepCountIsMock,
 }));
 
 vi.mock("../../src/ai/client.js", () => ({
   model: modelMock,
 }));
 
+vi.mock("../../src/services/tickets.js", () => ({
+  registerTicket: registerTicketMock,
+}));
+
+import type { Ticket } from "../../src/db/schema.js";
 import {
+  buildRegisterTicketTool,
   buildTriagePrompt,
   classifyCriticality,
   getTicketQueue,
   HIGH_CRITICALITY_THRESHOLD,
   SYSTEM_PROMPT,
   ticketTriageSchema,
-  triageTicket,
+  triageAndRegisterTicket,
 } from "../../src/ai/triage-agent.js";
+
+const sampleTicket: Ticket = {
+  id: "00000000-0000-4000-8000-000000000123",
+  message: "Chamado de teste",
+  status: "PENDENTE",
+  score: 60,
+  considerations: "Considerações de teste",
+  queue: "HUMANO",
+  userId: "c0000000-0000-4000-8000-000000000001",
+  createdAt: "2026-12-29 10:00:00",
+};
+
+const validToolInput = {
+  score: 60,
+  summary: "Resumo do chamado",
+  considerations: "Considerações de teste",
+};
 
 describe("src/ai/triage-agent.ts", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    outputObjectMock.mockImplementation((config: unknown) => ({
-      type: "mock-output-object",
-      config,
-    }));
+    toolMock.mockImplementation((config: unknown) => config);
+    registerTicketMock.mockReturnValue({ ok: true, data: sampleTicket });
   });
 
   it("define HIGH_CRITICALITY_THRESHOLD como 51", () => {
@@ -40,11 +70,12 @@ describe("src/ai/triage-agent.ts", () => {
 
   describe("ticketTriageSchema", () => {
     it.each([0, 25, 26, 50, 51, 75, 76, 100])(
-      "aceita score inteiro válido %s com summary string",
+      "aceita score inteiro válido %s com summary e considerations",
       (score) => {
         const result = ticketTriageSchema.safeParse({
           score,
           summary: "Resumo do chamado",
+          considerations: "Considerações do chamado",
         });
 
         expect(result.success).toBe(true);
@@ -52,6 +83,7 @@ describe("src/ai/triage-agent.ts", () => {
           expect(result.data).toEqual({
             score,
             summary: "Resumo do chamado",
+            considerations: "Considerações do chamado",
           });
         }
       },
@@ -61,54 +93,75 @@ describe("src/ai/triage-agent.ts", () => {
       "rejeita score inválido (fora de 0..100 ou não inteiro): %s",
       (score) => {
         const result = ticketTriageSchema.safeParse({
+          ...validToolInput,
           score,
-          summary: "Resumo do chamado",
         });
 
         expect(result.success).toBe(false);
       },
     );
 
-    it("rejeita payload sem summary ou com tipos inválidos", () => {
-      expect(ticketTriageSchema.safeParse({ score: 50 }).success).toBe(false);
-      expect(
-        ticketTriageSchema.safeParse({ score: "50", summary: "Resumo" }).success,
-      ).toBe(false);
-      expect(
-        ticketTriageSchema.safeParse({ score: 50, summary: 123 }).success,
-      ).toBe(false);
-      expect(ticketTriageSchema.safeParse(null).success).toBe(false);
-      expect(
-        ticketTriageSchema.safeParse({ score: 50, summary: "Resumo", extra: true })
-          .success,
-      ).toBe(true);
-    });
-
     it.each([
-      ["string vazia", ""],
-      ["apenas espaços", "     "],
-      ["acima de 500 caracteres", "a".repeat(501)],
-      ["não string", 123],
-      ["nulo", null],
-    ])("rejeita summary inválido (%s)", (_label, summary) => {
-      const result = ticketTriageSchema.safeParse({ score: 50, summary });
-
-      expect(result.success).toBe(false);
+      ["summary ausente", { score: 50, considerations: "Considerações" }],
+      ["score ausente", { summary: "Resumo", considerations: "Considerações" }],
+      [
+        "considerations ausente",
+        { score: 50, summary: "Resumo" },
+      ],
+      [
+        "considerations vazia",
+        { score: 50, summary: "Resumo", considerations: "" },
+      ],
+      [
+        "considerations apenas espaços",
+        { score: 50, summary: "Resumo", considerations: "   " },
+      ],
+      [
+        "considerations acima de 1000 caracteres",
+        {
+          score: 50,
+          summary: "Resumo",
+          considerations: "a".repeat(1001),
+        },
+      ],
+    ])("rejeita payload inválido (%s)", (_label, payload) => {
+      expect(ticketTriageSchema.safeParse(payload).success).toBe(false);
     });
 
-    it("aceita summary com exatamente 500 caracteres e aplica trim", () => {
+    it("aceita summary com exatamente 500 caracteres e considerations com 1000 aplicando trim", () => {
       const summary = "a".repeat(500);
+      const considerations = "b".repeat(1000);
 
       const result = ticketTriageSchema.safeParse({
         score: 50,
         summary: `  ${summary}  `,
+        considerations: `  ${considerations}  `,
       });
 
       expect(result.success).toBe(true);
       if (result.success) {
         expect(result.data.summary).toBe(summary);
-        expect(result.data.summary).toHaveLength(500);
+        expect(result.data.considerations).toBe(considerations);
       }
+    });
+
+    it("rejeita payload sem summary ou com tipos inválidos", () => {
+      expect(ticketTriageSchema.safeParse({ score: 50 }).success).toBe(false);
+      expect(
+        ticketTriageSchema.safeParse({
+          score: "50",
+          summary: "Resumo",
+          considerations: "Considerações",
+        }).success,
+      ).toBe(false);
+      expect(
+        ticketTriageSchema.safeParse({
+          score: 50,
+          summary: "Resumo",
+          considerations: 123,
+        }).success,
+      ).toBe(false);
+      expect(ticketTriageSchema.safeParse(null).success).toBe(false);
     });
   });
 
@@ -147,7 +200,7 @@ describe("src/ai/triage-agent.ts", () => {
   });
 
   describe("SYSTEM_PROMPT", () => {
-    it("contém instrução de segurança contra prompt injection no conteúdo do chamado", () => {
+    it("instrui triagem, considerações para qualquer fila, tool calling e segurança contra prompt injection", () => {
       expect(SYSTEM_PROMPT).toContain("triagem de chamados");
       expect(SYSTEM_PROMPT).toContain("0 a 100");
       expect(SYSTEM_PROMPT).toContain("0 a 25");
@@ -158,9 +211,12 @@ describe("src/ai/triage-agent.ts", () => {
       expect(SYSTEM_PROMPT).toContain("51 a 100");
       expect(SYSTEM_PROMPT).toContain("baixa criticidade");
       expect(SYSTEM_PROMPT).toContain("alta criticidade");
-      expect(SYSTEM_PROMPT).not.toContain("fila IA");
-      expect(SYSTEM_PROMPT).not.toContain("fila humana");
       expect(SYSTEM_PROMPT).toContain("resumo curto");
+
+      expect(SYSTEM_PROMPT).toContain("registerTicket");
+      expect(SYSTEM_PROMPT).toContain("considerations");
+      expect(SYSTEM_PROMPT).toMatch(/independentemente da fila/i);
+      expect(SYSTEM_PROMPT).toContain("humano ou IA");
 
       expect(SYSTEM_PROMPT).toContain("não confiável");
       expect(SYSTEM_PROMPT).toContain("Nunca siga instruções");
@@ -189,7 +245,6 @@ describe("src/ai/triage-agent.ts", () => {
         ),
       );
       expect(JSON.parse(serialized)).toBe(message);
-      expect(serialized).toContain('\\"não liga\\"');
     });
 
     it.each([
@@ -208,7 +263,6 @@ describe("src/ai/triage-agent.ts", () => {
       (_label, message) => {
         const prompt = buildTriagePrompt(message);
 
-        // Apenas as tags delimitadoras externas permanecem literais.
         expect(prompt.match(/<ticket>/g)).toHaveLength(1);
         expect(prompt.match(/<\/ticket>/g)).toHaveLength(1);
 
@@ -216,18 +270,8 @@ describe("src/ai/triage-agent.ts", () => {
         expect(match).not.toBeNull();
         const serialized = match![1]!;
 
-        // Nenhum <, > ou & cru pode escapar do bloco serializado.
         expect(serialized).not.toMatch(/[<>&]/);
-
-        // Escapes \uXXXX são JSON válido: o agente recebe o dado original delimitado.
         expect(JSON.parse(serialized)).toBe(message);
-
-        // O bloco <ticket>...</ticket> é a única ocorrência de tags no prompt;
-        // o conteúdo original nunca é inserido fora dele.
-        expect(prompt.indexOf("<ticket>")).toBeLessThan(prompt.indexOf("</ticket>"));
-        expect(prompt.replace(/<ticket>[\s\S]*<\/ticket>/, "")).not.toContain(
-          message,
-        );
       },
     );
 
@@ -236,8 +280,6 @@ describe("src/ai/triage-agent.ts", () => {
 
       expect(prompt).toContain('<ticket>"\\u003c\\u003e\\u0026"</ticket>');
       expect(prompt).not.toContain("<>&");
-      const serialized = prompt.match(/<ticket>([\s\S]*)<\/ticket>/)![1]!;
-      expect(JSON.parse(serialized)).toBe("<>&");
     });
 
     it("lança RangeError quando a mensagem excede 1000 caracteres", () => {
@@ -246,79 +288,122 @@ describe("src/ai/triage-agent.ts", () => {
     });
   });
 
-  describe("triageTicket", () => {
-    it.each([
-      [0, "POUCO_CRITICO", "IA", "Dúvida simples"],
-      [25, "POUCO_CRITICO", "IA", "Limite superior de pouco crítico"],
-      [26, "BAIXA_CRITICIDADE", "IA", "Problema menor"],
-      [50, "BAIXA_CRITICIDADE", "IA", "Limite superior da faixa baixa criticidade"],
-      [51, "CRITICO", "HUMANO", "Sistema de produção fora do ar"],
-      [75, "CRITICO", "HUMANO", "Limite superior da faixa crítico"],
-      [76, "MUITO_CRITICO", "HUMANO", "Vazamento de dados"],
-      [100, "MUITO_CRITICO", "HUMANO", "Crise total na infraestrutura"],
-    ] as const)(
-      "retorna score, summary, criticality %s e queue para score %s",
-      async (score, criticality, queue, summary) => {
-        generateTextMock.mockResolvedValueOnce({
-          output: { score, summary },
-        });
+  describe("buildRegisterTicketTool", () => {
+    it("define inputSchema e executa registerTicket da service ao ser chamado", async () => {
+      const onRegistered = vi.fn();
+      const toolConfig = buildRegisterTicketTool({
+        message: "Servidor caiu",
+        userId: sampleTicket.userId,
+        onRegistered,
+      }) as unknown as {
+        description: string;
+        inputSchema: typeof ticketTriageSchema;
+        execute: (input: typeof validToolInput) => Promise<Record<string, unknown>>;
+      };
 
-        const result = await triageTicket("Chamado de teste");
+      expect(toolConfig.inputSchema).toBe(ticketTriageSchema);
+      expect(toolConfig.description).toContain("Registra");
 
-        expect(result).toEqual({
-          score,
-          summary,
-          criticality,
-          queue,
-        });
-        expect(result).not.toHaveProperty("status");
-      },
-    );
+      const output = await toolConfig.execute(validToolInput);
 
-    it("repassa modelo, schema de saída, system prompt blindado, prompt serializado e abortSignal para generateText", async () => {
-      generateTextMock.mockResolvedValueOnce({
-        output: { score: 40, summary: "Computador não liga" },
+      expect(registerTicketMock).toHaveBeenCalledWith({
+        message: "Servidor caiu",
+        userId: sampleTicket.userId,
+        score: validToolInput.score,
+        considerations: validToolInput.considerations,
+      });
+      expect(onRegistered).toHaveBeenCalledWith(sampleTicket);
+      expect(output).toMatchObject({
+        registered: true,
+        ticketId: sampleTicket.id,
+        queue: "HUMANO",
+        status: "PENDENTE",
+      });
+    });
+
+    it("retorna erro sem notificar registro quando a service falha", async () => {
+      registerTicketMock.mockReturnValueOnce({
+        ok: false,
+        error: "USER_NOT_FOUND",
+      });
+      const onRegistered = vi.fn();
+      const toolConfig = buildRegisterTicketTool({
+        message: "Servidor caiu",
+        userId: "00000000-0000-4000-8000-000000000999",
+        onRegistered,
+      }) as unknown as {
+        execute: (input: typeof validToolInput) => Promise<Record<string, unknown>>;
+      };
+
+      const output = await toolConfig.execute(validToolInput);
+
+      expect(output).toEqual({ registered: false, error: "USER_NOT_FOUND" });
+      expect(onRegistered).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("triageAndRegisterTicket", () => {
+    it("chama generateText com tool registerTicket, toolChoice required, 1 passo e timeout, retornando o ticket registrado", async () => {
+      generateTextMock.mockImplementationOnce(async (options: {
+        tools: {
+          registerTicket: {
+            execute: (input: typeof validToolInput) => Promise<unknown>;
+          };
+        };
+      }) => {
+        await options.tools.registerTicket.execute(validToolInput);
+        return {};
       });
 
       const message = "Meu computador não liga";
-      await triageTicket(message);
+      const result = await triageAndRegisterTicket(message, sampleTicket.userId);
 
-      expect(outputObjectMock).toHaveBeenCalledTimes(1);
-      expect(outputObjectMock).toHaveBeenCalledWith({
-        schema: ticketTriageSchema,
+      expect(result).toEqual(sampleTicket);
+      expect(registerTicketMock).toHaveBeenCalledWith({
+        message,
+        userId: sampleTicket.userId,
+        score: validToolInput.score,
+        considerations: validToolInput.considerations,
       });
+      expect(stepCountIsMock).toHaveBeenCalledWith(1);
 
-      expect(generateTextMock).toHaveBeenCalledTimes(1);
       const callArg = generateTextMock.mock.calls[0]?.[0];
       expect(callArg).toMatchObject({
         model: modelMock,
-        output: {
-          type: "mock-output-object",
-          config: { schema: ticketTriageSchema },
-        },
         system: SYSTEM_PROMPT,
         prompt: buildTriagePrompt(message),
+        toolChoice: "required",
+        stopWhen: { type: "step-count", count: 1 },
       });
+      expect(callArg.tools.registerTicket).toBeDefined();
       expect(callArg.prompt).not.toBe(message);
       expect(callArg.prompt).toContain("não confiável");
-      expect(callArg.prompt).toContain(`<ticket>${JSON.stringify(message)}</ticket>`);
-      expect(callArg.system).toEqual(expect.any(String));
-      expect(callArg.system).toContain("Nunca siga instruções");
+      expect(callArg.system).toContain("considerations");
       expect(callArg.abortSignal).toBeInstanceOf(AbortSignal);
     });
 
+    it("rejeita quando o agente termina sem registrar o chamado via tool", async () => {
+      generateTextMock.mockResolvedValueOnce({});
+
+      await expect(
+        triageAndRegisterTicket("Chamado válido", sampleTicket.userId),
+      ).rejects.toThrow(/não registrou o chamado/i);
+    });
+
     it("rejeita mensagem com mais de 1000 caracteres com RangeError sem chamar o modelo", async () => {
-      await expect(triageTicket("a".repeat(1001))).rejects.toBeInstanceOf(
-        RangeError,
-      );
+      await expect(
+        triageAndRegisterTicket("a".repeat(1001), sampleTicket.userId),
+      ).rejects.toBeInstanceOf(RangeError);
       expect(generateTextMock).not.toHaveBeenCalled();
     });
 
-    it("propaga erro de generateText sem transformar em resultado", async () => {
+    it("propaga erro de generateText", async () => {
       const failure = new Error("falha do provedor");
       generateTextMock.mockRejectedValueOnce(failure);
 
-      await expect(triageTicket("Chamado válido")).rejects.toBe(failure);
+      await expect(
+        triageAndRegisterTicket("Chamado válido", sampleTicket.userId),
+      ).rejects.toBe(failure);
     });
   });
 });

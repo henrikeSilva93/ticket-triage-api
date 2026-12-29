@@ -2,8 +2,6 @@ export type UserServiceErrorCode = "USER_NOT_FOUND" | "EMAIL_IN_USE";
 
 export type TicketServiceErrorCode =
   | "USER_NOT_FOUND"
-  | "AI_TIMEOUT"
-  | "AI_UNAVAILABLE"
   | "TICKET_NOT_FOUND"
   | "TICKET_NOT_IN_HUMAN_QUEUE"
   | "TICKET_NOT_PENDING"

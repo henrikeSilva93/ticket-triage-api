@@ -10,18 +10,18 @@ import {
   vi,
 } from "vitest";
 
-const { triageTicketMock } = vi.hoisted(() => ({
-  triageTicketMock: vi.fn(),
+const { triageAndRegisterTicketMock } = vi.hoisted(() => ({
+  triageAndRegisterTicketMock: vi.fn(),
 }));
 
 vi.mock("../../src/ai/triage-agent.js", () => ({
-  triageTicket: triageTicketMock,
-  getTicketQueue: (score: number) => (score >= 51 ? "HUMANO" : "IA"),
+  triageAndRegisterTicket: triageAndRegisterTicketMock,
 }));
 
 import { buildApp } from "../../src/app.js";
 import { db, sqlite } from "../../src/db/client.js";
 import { ticketHandlers, tickets, users } from "../../src/db/schema.js";
+import { mockRegisterTicket } from "../helpers/triage-mock.js";
 import { nextRemoteAddress, SEED_USER_ID } from "./helpers.js";
 
 const SQLI_PAYLOADS = [
@@ -80,7 +80,7 @@ describe("regressão de SQL injection", () => {
   });
 
   beforeEach(() => {
-    triageTicketMock.mockReset();
+    triageAndRegisterTicketMock.mockReset();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -126,12 +126,7 @@ describe("regressão de SQL injection", () => {
   it.each(SQLI_PAYLOADS)(
     "trata payload %s em text de ticket como dado literal",
     async (_key, payload) => {
-      triageTicketMock.mockResolvedValueOnce({
-        score: 20,
-        summary: "Chamado comum",
-        criticality: "POUCO_CRITICO",
-        queue: "IA",
-      });
+      mockRegisterTicket(triageAndRegisterTicketMock, 20);
 
       const response = await app.inject({
         method: "POST",
@@ -141,7 +136,10 @@ describe("regressão de SQL injection", () => {
       });
 
       expect(response.statusCode).toBe(201);
-      expect(triageTicketMock).toHaveBeenCalledWith(payload);
+      expect(triageAndRegisterTicketMock).toHaveBeenCalledWith(
+        payload,
+        SEED_USER_ID,
+      );
 
       const persisted = db.select().from(tickets).all();
       expect(persisted).toHaveLength(1);
@@ -238,7 +236,7 @@ describe("regressão de SQL injection", () => {
       );
     }
 
-    expect(triageTicketMock).not.toHaveBeenCalled();
+    expect(triageAndRegisterTicketMock).not.toHaveBeenCalled();
     expect(db.select().from(tickets).all()).toHaveLength(0);
     expect(db.select().from(ticketHandlers).all()).toHaveLength(0);
     expect(db.select().from(users).all()).toHaveLength(1);

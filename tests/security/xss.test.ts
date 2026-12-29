@@ -10,18 +10,18 @@ import {
   vi,
 } from "vitest";
 
-const { triageTicketMock } = vi.hoisted(() => ({
-  triageTicketMock: vi.fn(),
+const { triageAndRegisterTicketMock } = vi.hoisted(() => ({
+  triageAndRegisterTicketMock: vi.fn(),
 }));
 
 vi.mock("../../src/ai/triage-agent.js", () => ({
-  triageTicket: triageTicketMock,
-  getTicketQueue: (score: number) => (score >= 51 ? "HUMANO" : "IA"),
+  triageAndRegisterTicket: triageAndRegisterTicketMock,
 }));
 
 import { buildApp } from "../../src/app.js";
 import { db, sqlite } from "../../src/db/client.js";
 import { ticketHandlers, tickets, users } from "../../src/db/schema.js";
+import { mockRegisterTicket } from "../helpers/triage-mock.js";
 import {
   expectSecurityHeaders,
   nextRemoteAddress,
@@ -71,7 +71,7 @@ describe("XSS armazenado em campos JSON", () => {
   });
 
   beforeEach(() => {
-    triageTicketMock.mockReset();
+    triageAndRegisterTicketMock.mockReset();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -120,12 +120,7 @@ describe("XSS armazenado em campos JSON", () => {
   it.each(XSS_PAYLOADS)(
     "persiste e retorna payload %s literalmente em text de ticket, como JSON com headers de segurança",
     async (_key, payload) => {
-      triageTicketMock.mockResolvedValueOnce({
-        score: 10,
-        summary: "Chamado com payload",
-        criticality: "POUCO_CRITICO",
-        queue: "IA",
-      });
+      mockRegisterTicket(triageAndRegisterTicketMock, 10);
 
       const response = await app.inject({
         method: "POST",
@@ -136,7 +131,10 @@ describe("XSS armazenado em campos JSON", () => {
 
       expect(response.statusCode).toBe(201);
       expectSecurityHeaders(response);
-      expect(triageTicketMock).toHaveBeenCalledWith(payload);
+      expect(triageAndRegisterTicketMock).toHaveBeenCalledWith(
+        payload,
+        SEED_USER_ID,
+      );
 
       const persisted = db.select().from(tickets).all();
       expect(persisted).toHaveLength(1);
