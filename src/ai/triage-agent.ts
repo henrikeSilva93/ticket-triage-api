@@ -14,7 +14,7 @@ import {
   type Criticality,
   type TicketQueue,
 } from "../services/ticket-rules.js";
-import { registerTicket } from "../services/tickets.js";
+import { completeTriageJob } from "../services/triage-jobs.js";
 import { model } from "./client.js";
 
 export {
@@ -92,23 +92,26 @@ export function buildTriagePrompt(message: string): string {
   ].join("\n");
 }
 
-type RegisteredTicketHolder = {
-  ticket: Ticket | null;
+export type TriageInput = {
+  jobId: string;
+  leaseToken: string;
+  message: string;
 };
 
 export function buildRegisterTicketTool(options: {
-  message: string;
-  userId: string;
+  jobId: string;
+  leaseToken: string;
   onRegistered: (ticket: Ticket) => void;
 }) {
   return tool({
     description:
       "Registra no banco o chamado já analisado e categorizado. Deve ser chamada exatamente uma vez com score, summary e considerations.",
     inputSchema: ticketTriageSchema,
+    // Idempotente: chamadas repetidas devolvem o ticket já registrado.
     execute: async ({ score, summary, considerations }) => {
-      const result = registerTicket({
-        message: options.message,
-        userId: options.userId,
+      const result = completeTriageJob({
+        jobId: options.jobId,
+        leaseToken: options.leaseToken,
         score,
         considerations,
       });
@@ -124,22 +127,23 @@ export function buildRegisterTicketTool(options: {
         ticketId: result.data.id,
         queue: result.data.queue,
         status: result.data.status,
-        score,
+        score: result.data.score,
         summary,
       };
     },
   });
 }
 
-export async function triageAndRegisterTicket(
-  message: string,
-  userId: string,
-): Promise<Ticket> {
-  const holder: RegisteredTicketHolder = { ticket: null };
+export async function triageAndRegisterTicket({
+  jobId,
+  leaseToken,
+  message,
+}: TriageInput): Promise<Ticket> {
+  const holder: { ticket: Ticket | null } = { ticket: null };
 
   const registerTicketTool = buildRegisterTicketTool({
-    message,
-    userId,
+    jobId,
+    leaseToken,
     onRegistered: (ticket) => {
       holder.ticket = ticket;
     },
@@ -152,6 +156,8 @@ export async function triageAndRegisterTicket(
     tools: { registerTicket: registerTicketTool },
     toolChoice: "required",
     stopWhen: stepCountIs(1),
+    // O retry é responsabilidade da fila.
+    maxRetries: 0,
     abortSignal: AbortSignal.timeout(AI_TIMEOUT_MS),
   });
 

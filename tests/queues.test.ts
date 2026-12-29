@@ -19,8 +19,8 @@ vi.mock("../src/ai/triage-agent.js", () => ({
 
 import { buildApp } from "../src/app.js";
 import { db, sqlite } from "../src/db/client.js";
-import { ticketHandlers, tickets } from "../src/db/schema.js";
-import { mockRegisterTicket } from "./helpers/triage-mock.js";
+import { ticketHandlers, tickets, triageJobs } from "../src/db/schema.js";
+import { mockRegisterTicket, processTriageQueue } from "./helpers/triage-mock.js";
 
 const SEED_USER_ID = "c0000000-0000-4000-8000-000000000001";
 
@@ -35,6 +35,7 @@ describe("GET /queues/:type/tickets", () => {
 
   beforeEach(() => {
     triageAndRegisterTicketMock.mockReset();
+    db.delete(triageJobs).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
   });
@@ -206,6 +207,7 @@ describe("GET /queues/:type/tickets", () => {
       payload: { text: "Meu computador não liga", userId: SEED_USER_ID },
     });
     expect(createResponse.statusCode).toBe(201);
+    await processTriageQueue();
 
     const response = await app.inject({
       method: "GET",

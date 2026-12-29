@@ -20,8 +20,8 @@ vi.mock("../../src/ai/triage-agent.js", () => ({
 
 import { buildApp } from "../../src/app.js";
 import { db, sqlite } from "../../src/db/client.js";
-import { ticketHandlers, tickets, users } from "../../src/db/schema.js";
-import { mockRegisterTicket } from "../helpers/triage-mock.js";
+import { ticketHandlers, tickets, triageJobs, users } from "../../src/db/schema.js";
+import { mockRegisterTicket, processTriageQueue } from "../helpers/triage-mock.js";
 import { nextRemoteAddress, SEED_USER_ID } from "./helpers.js";
 
 function setupInProgress(updates = "") {
@@ -70,6 +70,7 @@ describe("validação de entrada nas rotas", () => {
 
   beforeEach(() => {
     triageAndRegisterTicketMock.mockReset();
+    db.delete(triageJobs).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -187,9 +188,9 @@ describe("validação de entrada nas rotas", () => {
       });
 
       expect(response.statusCode).toBe(201);
+      await processTriageQueue();
       expect(triageAndRegisterTicketMock).toHaveBeenCalledWith(
-        text,
-        SEED_USER_ID,
+        expect.objectContaining({ message: text }),
       );
       const rows = db.select().from(tickets).all();
       expect(rows).toHaveLength(1);
@@ -208,9 +209,9 @@ describe("validação de entrada nas rotas", () => {
       });
 
       expect(response.statusCode).toBe(201);
+      await processTriageQueue();
       expect(triageAndRegisterTicketMock).toHaveBeenCalledWith(
-        text,
-        SEED_USER_ID,
+        expect.objectContaining({ message: text }),
       );
       expect(db.select().from(tickets).all()[0]!.message).toHaveLength(1000);
     });

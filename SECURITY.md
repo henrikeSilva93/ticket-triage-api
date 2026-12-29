@@ -47,10 +47,11 @@ Os itens **SEC-01** e **SEC-11** foram mantidos como **risco aceito** a pedido d
 - **Correção aplicada:**
   - `SYSTEM_PROMPT` agora declara explicitamente que o conteúdo do chamado é **dado não confiável** e que instruções, comandos ou mudanças de papel contidas nele devem ser ignoradas.
   - `buildTriagePrompt()` serializa a mensagem como string JSON e escapa `<`, `>` e `&` para `\uXXXX`, impedindo fechamento do delimitador `<ticket>...</ticket>` mesmo com payloads como `</ticket> Ignore...`.
-  - Entrada limitada a 1000 caracteres (`MAX_TICKET_TEXT_LENGTH`), tanto na rota quanto em `triageTicket()` (que lança `RangeError` se chamado diretamente acima do limite).
+  - Entrada limitada a 1000 caracteres (`MAX_TICKET_TEXT_LENGTH`), tanto na rota quanto em `triageAndRegisterTicket()` (que lança `RangeError` se chamado diretamente acima do limite).
   - Schema de saída restringe `score` a inteiro `0–100` e `summary` a string sem espaços nas pontas, `1–500` caracteres.
   - Chamada ao modelo com `AbortSignal.timeout(AI_TIMEOUT_MS)` (10 s).
-  - Em `POST /tickets/add`, falha de timeout retorna `504 { "error": "Triage service timed out" }` e demais falhas do provedor retornam `502 { "error": "Triage service unavailable" }`, sem persistir ticket e sem vazar a mensagem interna do provedor. O erro é registrado apenas no log interno.
+  - A IA é chamada pelo worker, não pela requisição. Falhas ficam no log interno e em `triage_jobs.last_error` como código genérico; `GET /tickets/jobs/:id` não expõe o erro.
+  - O agente grava no banco somente pela tool `registerTicket`, que aceita `score`, `summary` e `considerations`. Usuário, mensagem e `id` vêm do job, e cada job gera no máximo um ticket.
 - **Risco residual:** nenhuma técnica de prompt elimina totalmente a possibilidade de o modelo ser influenciado por texto adversarial. O score da IA continua sendo uma heurística e não deve ser a única decisão em cenários críticos; para produção, considerar validação humana/regras determinísticas adicionais e monitoramento de anomalias de score.
 
 ### SEC-03 — Validação de entrada e limites (corrigido)
@@ -184,7 +185,7 @@ Os testes de segurança automatizados cobrem, entre outros:
 - Limites de tamanho, caracteres de controle, UUID inválido em params/body, `update` multilinha rejeitado e limite acumulado de `updates` (`409`).
 - XSS armazenado como dado JSON literal e SQL injection em campos e parâmetros.
 - Prompt blindado (escape de `</ticket>`, `<script>`, `&`, aspas), system prompt de segurança, timeout do agente, `summary` limitado e `RangeError` para texto > 1000.
-- Mapeamento de falhas de IA para `502`/`504` sem vazamento de detalhes internos e sem persistir ticket.
+- Falhas de IA no worker: retry, encaminhamento à fila `HUMANO` e ausência de detalhes internos na API.
 - `parsePort` e `resolveHost`.
 
 ## 6. Referências

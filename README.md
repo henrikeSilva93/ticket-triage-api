@@ -46,7 +46,7 @@ O checkup OWASP completo está em [`SECURITY.md`](./SECURITY.md). Resumo do que 
 - **Validação estrita (Zod):** limites de tamanho para nome (`2–100`), e-mail (`≤ 254`), texto do chamado (`3–1000`) e andamento (`1–1000`, uma única linha); UUID obrigatório em `userId` e `:id`; caracteres de controle bloqueados.
 - **Limites de abuso:** body JSON de até `16 KB`, timeout de requisição de `15 s`, rate limit global de `100 req/min` por IP e de `20 req/min` em `POST /user` e `POST /tickets/add`, além de limite acumulado de `20.000` caracteres em `ticket_handlers.updates`.
 - **Headers e XSS:** `@fastify/helmet` com CSP restritiva (`default-src 'none'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` e respostas somente JSON. A API não sanitiza destrutivamente `<script>` etc.: o cliente deve escapar os dados ao renderizar.
-- **Prompt injection:** o agente de triagem instrui o modelo a tratar o chamado como dado não confiável, serializa a mensagem em JSON escapando `< > &` dentro de `<ticket>`, limita entrada/saída, aplica timeout de `10 s` na chamada ao Gemini e mapeia falhas para `502`/`504` sem vazar detalhes internos.
+- **Prompt injection:** o agente de triagem instrui o modelo a tratar o chamado como dado não confiável, serializa a mensagem em JSON escapando `< > &` dentro de `<ticket>`, limita entrada/saída, aplica timeout de `10 s` na chamada ao Gemini e trata falhas no worker, sem expor detalhes internos na API.
 - **SQL Injection / CSRF:** consultas usam Drizzle com parâmetros vinculados; API stateless sem cookies (CSRF não aplicável no desenho atual).
 
 ## Banco de dados (SQLite + Drizzle)
@@ -54,7 +54,7 @@ O checkup OWASP completo está em [`SECURITY.md`](./SECURITY.md). Resumo do que 
 O banco fica em `./data/app.db` por padrão (configurável via `DATABASE_URL` no `.env`).
 
 - Conexão: `src/db/client.ts`
-- Schema: `src/db/schema.ts` (tabelas `users`, `tickets` com o campo `considerations`, `ticket_handlers` e a tabela de exemplo `example_items`)
+- Schema: `src/db/schema.ts` (tabelas `users`, `tickets` com o campo `considerations`, `ticket_handlers`, `triage_jobs` e a tabela de exemplo `example_items`)
 - Config: `drizzle.config.ts`
 - Migrations geradas: `drizzle/`
 
@@ -104,15 +104,26 @@ curl -X POST http://localhost:3000/user \
 curl http://localhost:3000/user/<userId>/tickets
 ```
 
-`POST /tickets/add` — envia o texto para o agente de triagem; o agente entende o chamado, categoriza (`score`, `summary` e `considerations`) e registra o chamado via tool calling chamando `registerTicket` da service. A fila é derivada do `score`, e o chamado é salvo com `status` inicial `PENDENTE` e o `userId` do criador:
+`POST /tickets/add` — grava o chamado em uma fila persistente e responde `201` com o `id`, sem esperar a IA. Um worker faz a triagem em segundo plano e o agente registra o ticket via tool calling, com esse mesmo `id`. Até lá, o chamado não aparece em `GET /tickets`:
 
 ```bash
 curl -X POST http://localhost:3000/tickets/add \
   -H "Content-Type: application/json" \
+  -H "Idempotency-Key: <chave-unica>" \
   -d '{"text": "Meu computador não liga", "userId": "<userId>"}'
 ```
 
-Status possíveis do chamado: `PENDENTE`, `EM ANDAMENTO`, `FINALIZADO`. O tipo de fila é derivado apenas do `score` (`>= 51` → `HUMANO`, `< 51` → `IA`) e gravado na coluna `queue` (com `CHECK` no banco aceitando apenas `HUMANO` ou `IA`). Se a triagem com IA falhar, a rota retorna `502 { "error": "Triage service unavailable" }` (ou `504 { "error": "Triage service timed out" }` em timeout) sem criar o chamado.
+Status possíveis do chamado: `PENDENTE`, `EM ANDAMENTO`, `FINALIZADO`. O tipo de fila é derivado apenas do `score` (`>= 51` → `HUMANO`, `< 51` → `IA`) e gravado na coluna `queue` (com `CHECK` no banco aceitando apenas `HUMANO` ou `IA`).
+
+O header `Idempotency-Key` é opcional (até 255 caracteres ASCII, sem espaços). Repetir a chave com o mesmo usuário e texto retorna `200` com o mesmo `id`; com outro texto, `409`. Sem ele, cada envio cria um chamado.
+
+`GET /tickets/jobs/:id` — acompanha a triagem (`NA_FILA`, `PROCESSANDO`, `CONCLUIDO` ou `FALHOU`). `ticketId` é `null` até o ticket existir:
+
+```bash
+curl http://localhost:3000/tickets/jobs/<id>
+```
+
+Em falha temporária da IA há até 5 tentativas, com espera crescente. Em falha definitiva, o job vira `FALHOU` e o ticket é criado na fila `HUMANO` com score 51 e um aviso em `considerations`.
 
 `GET /queues/:type/tickets` — lista os chamados de uma fila (`HUMANO` ou `IA`), ordenados por `score DESC` e `created_at ASC`:
 
@@ -158,6 +169,7 @@ curl -X POST http://localhost:3000/tickets/<ticketId>/finish \
 | Content-Type não suportado | `415 { "error": "Unsupported media type" }` |
 | Rate limit excedido (global 100/min ou 20/min em `/user` e `/tickets/add`) | `429 { "error": "Too Many Requests" }` |
 | `update` com quebra de linha ou `updates` acima de 20.000 caracteres | `400` / `409 { "error": "Ticket updates limit reached" }` |
+| `Idempotency-Key` inválida / reutilizada com outro texto | `400` / `409` |
 | Rota inexistente | `404 { "error": "Not Found" }` |
 
 ## IA (Vercel AI SDK + Google Gemini)
@@ -181,15 +193,16 @@ const { text } = await generateText({
 
 ### Agente de triagem (tool calling)
 
-`src/ai/triage-agent.ts` contém o agente que entende o chamado, categoriza e registra o ticket via **tool calling** (`generateText` + `tool` + `stepCountIs(1)` do Vercel AI SDK). O agente é obrigado a chamar a tool `registerTicket`, que executa `registerTicket` da service e persiste `message`, `score`, `considerations`, `queue` (derivada do score) e `status: "PENDENTE"`. As `considerations` são obrigatórias para todo chamado, independentemente da fila (`HUMANO` ou `IA`):
+`src/ai/triage-agent.ts` contém o agente que entende o chamado, categoriza e registra o ticket via **tool calling** (`generateText` + `tool` + `stepCountIs(1)` do Vercel AI SDK). O agente é obrigado a chamar a tool `registerTicket`, que executa `completeTriageJob` da service: em uma única transação, ela conclui o job e persiste `message`, `score`, `considerations`, `queue` (derivada do score) e `status: "PENDENTE"`. As `considerations` são obrigatórias para todo chamado, independentemente da fila (`HUMANO` ou `IA`):
 
 ```ts
 import { triageAndRegisterTicket } from "./ai/triage-agent.js";
 
-const ticket = await triageAndRegisterTicket(
-  "O servidor de produção caiu",
-  "<userId>",
-);
+const ticket = await triageAndRegisterTicket({
+  jobId: job.id,
+  leaseToken: job.leaseToken,
+  message: job.message,
+});
 // { id, message, status: "PENDENTE", score: 95, considerations: "...", queue: "HUMANO", userId, createdAt }
 ```
 
@@ -217,7 +230,7 @@ O arquivo `api.http` na raiz do projeto contém requisições prontas para testa
 ├── data/                   # banco SQLite local (ignorado no git)
 ├── src/
 │   ├── app.ts              # cria a instância Fastify, helmet, rate limit e erros
-│   ├── server.ts           # sobe o servidor com HOST/PORT validados
+│   ├── server.ts           # sobe servidor e worker; encerra ambos com SIGINT/SIGTERM
 │   ├── ai/
 │   │   ├── client.ts       # provider Google Gemini + modelo (Vercel AI SDK)
 │   │   └── triage-agent.ts # agente de triagem blindado contra prompt injection
@@ -231,8 +244,12 @@ O arquivo `api.http` na raiz do projeto contém requisições prontas para testa
 │   ├── services/
 │   │   ├── result.ts       # ServiceResult e códigos de erro de domínio
 │   │   ├── ticket-rules.ts # faixas de criticidade e fila derivada do score
+│   │   ├── triage-jobs.ts  # fila persistente: enfileirar, reservar, concluir e falhar
 │   │   ├── tickets.ts      # regras de negócio de tickets e atendimento
 │   │   └── users.ts        # regras de negócio de usuários
+│   ├── workers/
+│   │   ├── triage-worker.ts # loop do worker de triagem
+│   │   └── triage-errors.ts # classificação de erros e espera entre tentativas
 │   └── routes/
 │       ├── tickets.ts      # HTTP: validação e mapeamento de erros de /tickets
 │       └── users.ts        # HTTP: validação e mapeamento de erros de /user
@@ -241,6 +258,7 @@ O arquivo `api.http` na raiz do projeto contém requisições prontas para testa
 │   ├── db/                 # testes de schema/migrations (tickets, usuários e handlers)
 │   ├── routes/             # testes da rota POST /tickets/add
 │   ├── services/           # testes unitários das regras de negócio
+│   ├── workers/            # testes da fila, do worker e de concorrência entre processos
 │   ├── security/           # testes de headers, limites, XSS, SQLi, prompt etc.
 │   ├── queues.test.ts      # testes das filas
 │   ├── tickets-handling.test.ts # testes de claim, updates e finish
@@ -254,6 +272,7 @@ O arquivo `api.http` na raiz do projeto contém requisições prontas para testa
 
 - Autenticação/autorização real (hoje o `userId` é informado no body; ver `SECURITY.md` — SEC-01)
 - Reabertura de chamados e histórico/troca de atendente
-- Mecanismo de worker/claim para a fila `IA`
+- Atendimento automático da fila `IA` (o worker atual faz apenas a triagem)
+- Limpeza periódica de jobs antigos em `triage_jobs`
 - Remover a tabela de exemplo `example_items`
 - Paginação nas listagens

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  MAX_IDEMPOTENCY_KEY_LENGTH,
   MAX_TICKET_TEXT_LENGTH,
   MAX_UPDATE_LENGTH,
   MAX_USER_EMAIL_LENGTH,
@@ -89,3 +90,13 @@ export const updateBodySchema = z.object({
       "update deve ser uma única linha sem caracteres de controle",
     ),
 });
+
+// Header opcional: apenas ASCII visível, sem espaços.
+export const idempotencyKeySchema = z
+  .string()
+  .max(
+    MAX_IDEMPOTENCY_KEY_LENGTH,
+    `Idempotency-Key deve ter no máximo ${MAX_IDEMPOTENCY_KEY_LENGTH} caracteres`,
+  )
+  .regex(/^[\x21-\x7E]+$/, "Idempotency-Key inválido")
+  .optional();

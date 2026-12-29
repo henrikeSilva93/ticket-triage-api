@@ -58,7 +58,7 @@ describe("schema/migrations das tabelas users e ticket_handlers", () => {
       .get();
   }
 
-  it("cria as tabelas users, ticket_handlers, tickets e example_items", () => {
+  it("cria as tabelas users, ticket_handlers, tickets, triage_jobs e example_items", () => {
     const tableNames = sqlite
       .prepare(
         `SELECT name FROM sqlite_master
@@ -73,6 +73,7 @@ describe("schema/migrations das tabelas users e ticket_handlers", () => {
       { name: "example_items" },
       { name: "ticket_handlers" },
       { name: "tickets" },
+      { name: "triage_jobs" },
       { name: "users" },
     ]);
   });

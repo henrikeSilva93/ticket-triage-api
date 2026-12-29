@@ -1,6 +1,5 @@
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
-import { triageAndRegisterTicket } from "../ai/triage-agent.js";
 import { QUEUE_TYPES } from "../db/schema.js";
 import {
   DEFAULT_AI_RATE_LIMIT_MAX,
@@ -9,6 +8,7 @@ import {
 import {
   addTicketBodySchema,
   entityIdParamsSchema,
+  idempotencyKeySchema,
   updateBodySchema,
   userIdBodySchema,
 } from "../security/validation.js";
@@ -20,23 +20,9 @@ import {
   listTickets,
   listTicketsByQueue,
 } from "../services/tickets.js";
-import { getUserById } from "../services/users.js";
+import { enqueueTriageJob, getTriageJob } from "../services/triage-jobs.js";
 
 const queueTypeSchema = z.enum(QUEUE_TYPES);
-
-function isTimeoutError(error: unknown, depth = 0): boolean {
-  if (depth > 5 || typeof error !== "object" || error === null) {
-    return false;
-  }
-
-  const { name, cause } = error as { name?: unknown; cause?: unknown };
-
-  if (name === "TimeoutError" || name === "AbortError") {
-    return true;
-  }
-
-  return isTimeoutError(cause, depth + 1);
-}
 
 const TICKET_ERROR_RESPONSES: Record<
   TicketServiceErrorCode,
@@ -108,32 +94,68 @@ export const ticketsRoutes: FastifyPluginAsync = async (app) => {
         });
       }
 
-      const user = getUserById(parsed.data.userId);
+      const parsedKey = idempotencyKeySchema.safeParse(
+        request.headers["idempotency-key"],
+      );
 
-      if (!user.ok) {
-        return reply.status(404).send({ error: "User not found" });
+      if (!parsedKey.success) {
+        return reply.status(400).send({
+          error: "Invalid Idempotency-Key header",
+          details: parsedKey.error.flatten(),
+        });
       }
 
-      try {
-        await triageAndRegisterTicket(parsed.data.text, parsed.data.userId);
-      } catch (error) {
-        if (isTimeoutError(error)) {
-          request.log.warn({ err: error }, "Tempo esgotado na triagem com IA");
-          return reply
-            .status(504)
-            .send({ error: "Triage service timed out" });
-        }
+      const result = enqueueTriageJob({
+        message: parsed.data.text,
+        userId: parsed.data.userId,
+        idempotencyKey: parsedKey.data,
+      });
 
-        request.log.error({ err: error }, "Falha na triagem com IA");
-        return reply.status(502).send({ error: "Triage service unavailable" });
+      if (!result.ok) {
+        return result.error === "USER_NOT_FOUND"
+          ? reply.status(404).send({ error: "User not found" })
+          : reply.status(409).send({
+              error: "Idempotency-Key already used with a different request",
+            });
       }
 
-      return reply.status(201).send({
+      // 200 quando a chave já havia criado este chamado.
+      return reply.status(result.data.created ? 201 : 200).send({
+        id: result.data.job.id,
         status: "CRIADO",
         text: "Chamado criado com sucesso",
       });
     },
   );
+
+  app.get("/tickets/jobs/:id", async (request, reply) => {
+    const parsedParams = entityIdParamsSchema.safeParse(request.params);
+
+    if (!parsedParams.success) {
+      return reply.status(400).send({
+        error: "Invalid request params",
+        details: parsedParams.error.flatten(),
+      });
+    }
+
+    const result = getTriageJob(parsedParams.data.id);
+
+    if (!result.ok) {
+      return reply.status(404).send({ error: "Job not found" });
+    }
+
+    const { id, status, attempts, createdAt, updatedAt } = result.data;
+    const finished = status === "CONCLUIDO" || status === "FALHOU";
+
+    return reply.send({
+      id,
+      status,
+      attempts,
+      ticketId: finished ? id : null,
+      createdAt,
+      updatedAt,
+    });
+  });
 
   app.post("/tickets/:id/claim", async (request, reply) => {
     const parsed = userIdBodySchema.safeParse(request.body);

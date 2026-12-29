@@ -30,7 +30,7 @@ describe("schema/migration da tabela tickets", () => {
     sqlite.close();
   });
 
-  it("aplica as migrations e mantém example_items, ticket_handlers, tickets e users (sem queues)", () => {
+  it("aplica as migrations e mantém example_items, ticket_handlers, tickets, triage_jobs e users (sem queues)", () => {
     const tableNames = sqlite
       .prepare(
         `SELECT name FROM sqlite_master
@@ -45,6 +45,7 @@ describe("schema/migration da tabela tickets", () => {
       { name: "example_items" },
       { name: "ticket_handlers" },
       { name: "tickets" },
+      { name: "triage_jobs" },
       { name: "users" },
     ]);
 

@@ -4,13 +4,13 @@ const {
   generateTextMock,
   toolMock,
   stepCountIsMock,
-  registerTicketMock,
+  completeTriageJobMock,
   modelMock,
 } = vi.hoisted(() => ({
   generateTextMock: vi.fn(),
   toolMock: vi.fn((config: unknown) => config),
   stepCountIsMock: vi.fn((count: number) => ({ type: "step-count", count })),
-  registerTicketMock: vi.fn(),
+  completeTriageJobMock: vi.fn(),
   modelMock: { provider: "mock-google", modelId: "mock-gemini" },
 }));
 
@@ -24,8 +24,8 @@ vi.mock("../../src/ai/client.js", () => ({
   model: modelMock,
 }));
 
-vi.mock("../../src/services/tickets.js", () => ({
-  registerTicket: registerTicketMock,
+vi.mock("../../src/services/triage-jobs.js", () => ({
+  completeTriageJob: completeTriageJobMock,
 }));
 
 import type { Ticket } from "../../src/db/schema.js";
@@ -51,6 +51,8 @@ const sampleTicket: Ticket = {
   createdAt: "2026-12-29 10:00:00",
 };
 
+const lease = { jobId: sampleTicket.id, leaseToken: "token-de-teste" };
+
 const validToolInput = {
   score: 60,
   summary: "Resumo do chamado",
@@ -61,7 +63,7 @@ describe("src/ai/triage-agent.ts", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     toolMock.mockImplementation((config: unknown) => config);
-    registerTicketMock.mockReturnValue({ ok: true, data: sampleTicket });
+    completeTriageJobMock.mockReturnValue({ ok: true, data: sampleTicket });
   });
 
   it("define HIGH_CRITICALITY_THRESHOLD como 51", () => {
@@ -289,11 +291,10 @@ describe("src/ai/triage-agent.ts", () => {
   });
 
   describe("buildRegisterTicketTool", () => {
-    it("define inputSchema e executa registerTicket da service ao ser chamado", async () => {
+    it("define inputSchema e executa completeTriageJob da service ao ser chamado", async () => {
       const onRegistered = vi.fn();
       const toolConfig = buildRegisterTicketTool({
-        message: "Servidor caiu",
-        userId: sampleTicket.userId,
+        ...lease,
         onRegistered,
       }) as unknown as {
         description: string;
@@ -306,9 +307,8 @@ describe("src/ai/triage-agent.ts", () => {
 
       const output = await toolConfig.execute(validToolInput);
 
-      expect(registerTicketMock).toHaveBeenCalledWith({
-        message: "Servidor caiu",
-        userId: sampleTicket.userId,
+      expect(completeTriageJobMock).toHaveBeenCalledWith({
+        ...lease,
         score: validToolInput.score,
         considerations: validToolInput.considerations,
       });
@@ -322,14 +322,13 @@ describe("src/ai/triage-agent.ts", () => {
     });
 
     it("retorna erro sem notificar registro quando a service falha", async () => {
-      registerTicketMock.mockReturnValueOnce({
+      completeTriageJobMock.mockReturnValueOnce({
         ok: false,
-        error: "USER_NOT_FOUND",
+        error: "JOB_LEASE_LOST",
       });
       const onRegistered = vi.fn();
       const toolConfig = buildRegisterTicketTool({
-        message: "Servidor caiu",
-        userId: "00000000-0000-4000-8000-000000000999",
+        ...lease,
         onRegistered,
       }) as unknown as {
         execute: (input: typeof validToolInput) => Promise<Record<string, unknown>>;
@@ -337,7 +336,7 @@ describe("src/ai/triage-agent.ts", () => {
 
       const output = await toolConfig.execute(validToolInput);
 
-      expect(output).toEqual({ registered: false, error: "USER_NOT_FOUND" });
+      expect(output).toEqual({ registered: false, error: "JOB_LEASE_LOST" });
       expect(onRegistered).not.toHaveBeenCalled();
     });
   });
@@ -356,12 +355,11 @@ describe("src/ai/triage-agent.ts", () => {
       });
 
       const message = "Meu computador não liga";
-      const result = await triageAndRegisterTicket(message, sampleTicket.userId);
+      const result = await triageAndRegisterTicket({ ...lease, message });
 
       expect(result).toEqual(sampleTicket);
-      expect(registerTicketMock).toHaveBeenCalledWith({
-        message,
-        userId: sampleTicket.userId,
+      expect(completeTriageJobMock).toHaveBeenCalledWith({
+        ...lease,
         score: validToolInput.score,
         considerations: validToolInput.considerations,
       });
@@ -373,6 +371,7 @@ describe("src/ai/triage-agent.ts", () => {
         system: SYSTEM_PROMPT,
         prompt: buildTriagePrompt(message),
         toolChoice: "required",
+        maxRetries: 0,
         stopWhen: { type: "step-count", count: 1 },
       });
       expect(callArg.tools.registerTicket).toBeDefined();
@@ -386,13 +385,13 @@ describe("src/ai/triage-agent.ts", () => {
       generateTextMock.mockResolvedValueOnce({});
 
       await expect(
-        triageAndRegisterTicket("Chamado válido", sampleTicket.userId),
+        triageAndRegisterTicket({ ...lease, message: "Chamado válido" }),
       ).rejects.toThrow(/não registrou o chamado/i);
     });
 
     it("rejeita mensagem com mais de 1000 caracteres com RangeError sem chamar o modelo", async () => {
       await expect(
-        triageAndRegisterTicket("a".repeat(1001), sampleTicket.userId),
+        triageAndRegisterTicket({ ...lease, message: "a".repeat(1001) }),
       ).rejects.toBeInstanceOf(RangeError);
       expect(generateTextMock).not.toHaveBeenCalled();
     });
@@ -402,7 +401,7 @@ describe("src/ai/triage-agent.ts", () => {
       generateTextMock.mockRejectedValueOnce(failure);
 
       await expect(
-        triageAndRegisterTicket("Chamado válido", sampleTicket.userId),
+        triageAndRegisterTicket({ ...lease, message: "Chamado válido" }),
       ).rejects.toBe(failure);
     });
   });

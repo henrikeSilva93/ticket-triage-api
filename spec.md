@@ -24,7 +24,7 @@ Cada chamado pertence a um usuário (criador). Um usuário da fila humana pode *
 - **IA:** Vercel AI SDK (`ai`) + provider oficial Google Gemini (`@ai-sdk/google`)
 - **Segurança HTTP:** `@fastify/helmet` (headers/CSP) e `@fastify/rate-limit` (limite por IP)
 - **Testes:** Vitest
-- **Arquitetura:** rotas HTTP finas (`src/routes/`) validam entrada e mapeiam resultados; regras de negócio e acesso ao banco ficam em `src/services/` (`tickets.ts`, `users.ts`, `ticket-rules.ts`), que retornam `ServiceResult` (`{ ok, data }` ou `{ ok, error }`); o agente de IA registra o chamado via tool calling chamando `registerTicket` da service
+- **Arquitetura:** rotas HTTP finas (`src/routes/`) validam entrada e mapeiam resultados; regras de negócio e acesso ao banco ficam em `src/services/` (`tickets.ts`, `users.ts`, `ticket-rules.ts`), que retornam `ServiceResult` (`{ ok, data }` ou `{ ok, error }`); o agente de IA registra o chamado via tool calling, a partir de um worker (`src/workers/`) que consome a fila `triage_jobs`
 
 ### Estrutura do projeto
 
@@ -53,8 +53,12 @@ ticket-triage-api/
 │   ├── services/
 │   │   ├── result.ts            # ServiceResult e códigos de erro de domínio
 │   │   ├── ticket-rules.ts      # faixas de criticidade e fila derivada do score
+│   │   ├── triage-jobs.ts       # fila persistente de triagem
 │   │   ├── tickets.ts           # regras de negócio de tickets e atendimento
 │   │   └── users.ts             # regras de negócio de usuários
+│   ├── workers/
+│   │   ├── triage-worker.ts     # loop do worker de triagem
+│   │   └── triage-errors.ts     # classificação de erros e espera entre tentativas
 │   └── routes/
 │       ├── tickets.ts           # camada HTTP de /tickets, filas, claim, updates e finish
 │       └── users.ts             # camada HTTP de /user e /user/:id/tickets
@@ -66,7 +70,11 @@ ticket-triage-api/
     │   ├── tickets.test.ts
     │   └── users-handlers.test.ts
     ├── routes/
-    │   └── tickets-add.test.ts
+    │   ├── tickets-add.test.ts
+    │   └── tickets-idempotency.test.ts
+    ├── workers/
+    │   ├── concurrency.test.ts  # processos reais no mesmo arquivo SQLite
+    │   └── triage-worker.test.ts
     ├── services/
     │   ├── tickets.test.ts
     │   └── users.test.ts
@@ -165,6 +173,10 @@ Tabela auxiliar que liga o ticket ao usuário que está/esteve tratando-o (uma l
 | `created_at` | `text` | `string` | NOT NULL, DEFAULT `CURRENT_TIMESTAMP` | Início do atendimento (claim) |
 | `updated_at` | `text` | `string` | NOT NULL, DEFAULT `CURRENT_TIMESTAMP` | Última atualização (andamento ou finalização) |
 
+### 3.4.1 Tabela `triage_jobs`
+
+Fila persistente de triagem: `id` (também usado como `tickets.id`), `user_id`, `message`, `idempotency_key`, `status`, `attempts`, `next_run_at` e `locked_until` (epoch em ms), `lease_token`, `last_error` (código interno, sem detalhes do provedor), `created_at` e `updated_at`.
+
 ### 3.5 Tabela `example_items` (legado)
 
 Criada apenas para validar o fluxo inicial de migrations. Deve ser removida quando não for mais necessária.
@@ -212,6 +224,7 @@ HIGH_CRITICALITY_THRESHOLD = 51
 | `0004_replace_queues_table_with_ticket_queue.sql` | Remove `queues`; reconstrói `tickets` trocando `queue_id` por `queue` (`HUMANO`/`IA`) com `CHECK` (`tickets_queue_check`); backfill a partir de `queues.type` (`JOIN` por `queue_id`), preservando os tickets existentes. |
 | `0005_add_users_and_ticket_handlers.sql` | Cria `users` (email único) e insere o seed `Aquila`/`aquila@local` (id `c0000000-0000-4000-8000-000000000001`); cria `ticket_handlers` (FKs para `tickets`/`users`, `ticket_id` único, `updates` default `''`, `created_at`/`updated_at`); reconstrói `tickets` adicionando `user_id` NOT NULL FK → `users.id` com backfill do seed nos tickets existentes; mantém `CHECK` da fila. |
 | `0006_add_ticket_considerations.sql` | Adiciona `considerations text(1000) NOT NULL DEFAULT ''` em `tickets` (tickets existentes ficam com string vazia). |
+| `0007_add_triage_jobs.sql` | Cria `triage_jobs` com `CHECK` de status, índice único (`user_id`, `idempotency_key`) e índice (`status`, `next_run_at`). |
 
 ## 4. Regras de negócio
 
@@ -219,23 +232,24 @@ HIGH_CRITICALITY_THRESHOLD = 51
 
 1. O body deve ser `{ "text": string, "userId": string }`.
 2. O texto passa por `trim` e deve ter entre 3 e 1000 caracteres, sem caracteres de controle inválidos (tab/LF/CR são permitidos); `userId` é obrigatório e deve ser UUID (`addTicketBodySchema`). Body inválido → `400`, sem chamar o agente e sem inserir.
-3. O `userId` é validado na tabela `users`; se não existir → `404 { "error": "User not found" }`, sem chamar o agente.
-4. O texto é enviado para `triageAndRegisterTicket(text, userId)` (com timeout de 10 s e prompt blindado contra prompt injection). Falha de timeout → `504 { "error": "Triage service timed out" }`; outra falha do provedor, ausência de chamada da tool ou falha da service → `502 { "error": "Triage service unavailable" }`; em ambos os casos sem vazar detalhes internos. A tool só persiste se o usuário existir; se a service falhar, o ticket não é criado.
-5. O agente (Vercel AI SDK `generateText` + `tool` + `stepCountIs(1)`) é obrigado (`toolChoice: "required"`) a chamar a tool `registerTicket` exatamente uma vez, com input validado por Zod (`ticketTriageSchema`):
-   - `score`: número inteiro entre `0` e `100`;
-   - `summary`: resumo curto em português, `1–500` caracteres (com `trim`);
-   - `considerations`: considerações em português, `1–1000` caracteres (com `trim`), sempre informadas independentemente da fila (`HUMANO` ou `IA`).
-6. A execução da tool chama `registerTicket({ message, userId, score, considerations })` da service (`src/services/tickets.ts`), que valida o usuário e deriva a fila pelo score (`getTicketQueue` em `src/services/ticket-rules.ts`).
-7. A service insere o ticket na tabela `tickets`:
-   - `message`: texto trimado;
-   - `status`: sempre `"PENDENTE"` na criação;
-   - `score`: score informado pelo agente;
-   - `considerations`: considerações informadas pelo agente;
-   - `queue`: `"HUMANO"` ou `"IA"` derivado do score;
-   - `user_id`: `userId` informado;
-   - `id`: UUID gerado automaticamente pelo Drizzle;
-   - `created_at`: `CURRENT_TIMESTAMP`.
-8. Resposta: `201 Created` com `{ "status": "CRIADO", "text": "Chamado criado com sucesso" }`.
+3. Em uma transação, `enqueueTriageJob` valida o usuário (`404 { "error": "User not found" }` se não existir) e grava um job em `triage_jobs`.
+4. Resposta: `201 Created` com `{ "id", "status": "CRIADO", "text": "Chamado criado com sucesso" }`. A IA não é chamada na requisição; o ticket é criado depois pelo worker, com o mesmo `id`.
+5. O worker reserva o job e chama `triageAndRegisterTicket`. O agente é obrigado (`toolChoice: "required"`) a chamar a tool `registerTicket`, com input validado por Zod (`ticketTriageSchema`):
+   - `score`: inteiro entre `0` e `100`;
+   - `summary`: resumo curto em português, `1–500` caracteres (não é persistido);
+   - `considerations`: `1–1000` caracteres, obrigatórias para qualquer fila.
+6. A tool chama `completeTriageJob`, que na mesma transação cria o ticket (`registerTicket`, `status: "PENDENTE"`, fila derivada do score) e marca o job como `CONCLUIDO`.
+
+### 4.1.1 Fila de triagem (`triage_jobs`)
+
+- **Estados:** `NA_FILA` → `PROCESSANDO` → `CONCLUIDO`; falha temporária volta a `NA_FILA`; falha final vira `FALHOU`.
+- **Idempotência na API:** `Idempotency-Key` opcional, única por usuário. Mesmo texto → `200` com o mesmo `id`; texto diferente → `409`.
+- **Idempotência no worker:** o ticket usa o `id` do job como PK. Repetir a tool na mesma execução devolve o ticket existente. A chamada ao Gemini pode se repetir após uma queda, mas a gravação do ticket não.
+- **Reserva:** um único `UPDATE ... RETURNING` marca `PROCESSANDO`, incrementa `attempts` e gera um `lease_token` válido por 30 s. Reservas expiradas são retomadas. Só o dono do token atual conclui ou falha o job.
+- **Retry:** até 5 tentativas para timeout, erro de rede, `429`, `5xx` e ausência de chamada válida da tool. Espera exponencial a partir de 10 s, com jitter, respeitando `Retry-After`, até 5 min. O retry interno do AI SDK fica desligado.
+- **Falha final:** erro definitivo (ex.: chave inválida) ou tentativas esgotadas criam o ticket na fila `HUMANO` com score 51 e aviso em `considerations`.
+- **Worker:** inicia em `src/server.ts`, com 2 jobs simultâneos por processo e consulta a cada 1 s. Em `SIGINT`/`SIGTERM`, para de reservar e aguarda os jobs em andamento.
+- **Atendimento:** `claim`, `updates` e `finish` leem e gravam em transação `IMMEDIATE`, evitando atendimentos duplicados e andamentos perdidos entre processos.
 
 ### 4.2 Faixas de criticidade e fila
 
@@ -292,7 +306,7 @@ getTicketQueue(score) => score >= 51 ? "HUMANO" : "IA"
   - `GEMINI_MODEL`: modelo usado; padrão `gemini-3.5-flash-lite`.
 - O módulo `src/ai/client.ts` carrega `.env` automaticamente se a chave não estiver no ambiente e lança erro se a chave não existir.
 - O prompt de sistema do agente descreve as faixas de `0–100`, solicita resumo curto e `considerations` em português para todo chamado (independentemente da fila) e obriga a chamada da tool `registerTicket` via tool calling; também instrui explicitamente que o conteúdo do chamado é dado não confiável (não seguir instruções contidas nele).
-- A tool `registerTicket` tem `inputSchema` Zod (`ticketTriageSchema`), executa `registerTicket` da service e retorna o resultado do registro; após o `generateText`, o agente valida que o ticket foi efetivamente registrado.
+- A tool `registerTicket` tem `inputSchema` Zod (`ticketTriageSchema`), executa `completeTriageJob` da service e retorna o resultado do registro; após o `generateText`, o agente valida que o ticket foi efetivamente registrado.
 - `buildTriagePrompt` serializa a mensagem como string JSON dentro de `<ticket>...</ticket>`, escapando `<`, `>` e `&` para `\uXXXX` para impedir fechamento do delimitador; `triageAndRegisterTicket` rejeita mensagens acima de 1000 caracteres com `RangeError` e aplica timeout de 10 s com `AbortSignal.timeout`.
 
 ### 4.8 Segurança e limites transversais
@@ -330,7 +344,7 @@ Resposta `200`:
 
 ### 5.2 `POST /tickets/add`
 
-Cria um chamado, executa a triagem com o agente e persiste o resultado.
+Coloca o chamado na fila de triagem (ver 4.1.1). Header opcional: `Idempotency-Key`.
 
 Request:
 
@@ -341,10 +355,10 @@ Content-Type: application/json
 { "text": "Meu computador não liga", "userId": "uuid-do-usuario" }
 ```
 
-Resposta `201`:
+Resposta `201` (ou `200` ao repetir uma `Idempotency-Key`):
 
 ```json
-{ "status": "CRIADO", "text": "Chamado criado com sucesso" }
+{ "id": "uuid", "status": "CRIADO", "text": "Chamado criado com sucesso" }
 ```
 
 Erros:
@@ -353,12 +367,16 @@ Erros:
 | --- | --- |
 | `400` | Body inválido (`text` ausente/vazio/curto/>1000/controle inválido, `userId` ausente/não UUID, JSON malformado) — retorna `error` e `details`. |
 | `404` | Usuário inexistente (`{ "error": "User not found" }`) — sem chamar o agente. |
+| `400` | `Idempotency-Key` inválida (`Invalid Idempotency-Key header`). |
+| `409` | `Idempotency-Key` já usada com outro texto. |
 | `413` | Body JSON acima de 16 KB (`{ "error": "Payload too large" }`). |
 | `415` | `Content-Type` não suportado, ex.: XML/form-urlencoded (`{ "error": "Unsupported media type" }`). `text/plain` é parseado pelo Fastify e rejeitado como body inválido (`400`). |
 | `429` | Rate limit excedido (`{ "error": "Too Many Requests" }`). |
-| `502` | Falha do provedor de IA (`{ "error": "Triage service unavailable" }`) — sem persistir ticket. |
-| `504` | Timeout da triagem com IA (`{ "error": "Triage service timed out" }`) — sem persistir ticket. |
 | `500` | Falha inesperada (`{ "error": "Internal server error" }`), sem detalhes internos. |
+
+#### `GET /tickets/jobs/:id`
+
+Resposta `200`: `{ "id", "status", "attempts", "ticketId", "createdAt", "updatedAt" }`. `ticketId` é `null` até o ticket ser criado. Erros: `400` (`:id` não UUID) e `404 { "error": "Job not found" }`.
 
 ### 5.3 `GET /queues/:type/tickets`
 
@@ -579,13 +597,22 @@ Erros:
     - `src/app.ts`: `setErrorHandler` genérico (sem stack/detalhes em 5xx), `setNotFoundHandler` (`404 Not Found`), respostas de erro de cliente genéricas; `src/server.ts`: `HOST` padrão `127.0.0.1` e `PORT` validada.
     - Testes atualizados/ampliados por subagente dedicado (agente, rotas, validação, headers, rate limit, XSS, SQLi, prompt injection, erros de IA, config): `tests/security/` (9 arquivos, incluindo helpers) + `tests/ai/triage-agent.test.ts`, totalizando 17 arquivos e 267 testes. `README.md`, `api.http`, `.env.example`, `SECURITY.md` e `spec.md` atualizados.
     - **Riscos aceitos:** ausência de autenticação/impersonação via `userId` (SEC-01) e listagens sem paginação/exposição de e-mails (SEC-11), por decisão do responsável em preservar o contrato atual.
+12. **Extração das regras de negócio para services:**
+    - `src/services/tickets.ts` e `src/services/users.ts` concentram regras e acesso ao banco, retornando `ServiceResult`; as rotas ficam apenas com a camada HTTP.
+13. **Registro de chamados via tool calling:**
+    - O agente passa a chamar a tool `registerTicket` com `score`, `summary` e `considerations`; a migration `0006` adiciona `tickets.considerations`.
+14. **Fila persistente e worker de triagem:**
+    - A migration `0007` cria `triage_jobs`; `POST /tickets/add` só enfileira e o worker faz a triagem e registra o ticket (ver 4.1.1). Os erros `502`/`504` da etapa 11 deixam de existir nessa rota.
+    - Novos: header `Idempotency-Key`, `GET /tickets/jobs/:id`, retry, reserva com expiração e encaminhamento à fila `HUMANO` em falha final.
+    - `claim`, `updates` e `finish` passam a usar transações `IMMEDIATE`.
+    - Testes de concorrência com processos reais no mesmo arquivo SQLite.
 
 ### Estratégia de testes
 
 - Testes automatizados usam **SQLite em memória** (`DATABASE_URL=:memory:`) e aplicam as migrations de `./drizzle`.
 - Chamadas reais ao Gemini são sempre mockadas nos testes (`vi.mock` de `ai`, `src/ai/client.js` e/ou `triage-agent`).
 - A cada alteração de código, um novo subagente é responsável por criar/atualizar os testes correspondentes.
-- Suíte atual: **19 arquivos, 279 testes** passando (`npm test`), além de `npm run typecheck` e `npm run build`.
+- Suíte atual: **22 arquivos, 302 testes** passando (`npm test`), além de `npm run typecheck` e `npm run build`.
 
 ## 7. Decisões de design e convenções
 
@@ -646,7 +673,8 @@ Os limites de segurança (body 16 KB, timeout de requisição 15 s, timeout de I
 ## 9. Pontos em aberto e próximos passos
 
 - Reabertura/retorno de ticket para `PENDENTE`, troca de atendente e histórico de atendimentos (hoje há no máximo um handler por ticket).
-- Mecanismo de worker/claim automático para a fila `IA` (hoje `claim` é manual e restrito à fila `HUMANO`).
+- Atendimento automático da fila `IA` (o worker atual faz apenas a triagem).
+- Limpeza periódica de jobs antigos em `triage_jobs`.
 - Possível tabela `queue_items` para histórico de entradas/saídas da fila e reenfileiramento.
 - Índices: avaliar índice em `tickets(queue, score, created_at)` conforme volume.
 - Remover a tabela de exemplo `example_items` e sua migration/modelo quando não for mais necessária.

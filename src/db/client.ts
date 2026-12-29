@@ -20,6 +20,8 @@ if (databaseUrl !== ":memory:") {
 
 export const sqlite = new Database(databaseUrl);
 
+// Espera o lock de escrita de outros processos em vez de falhar com SQLITE_BUSY.
+sqlite.pragma("busy_timeout = 5000");
 sqlite.pragma("journal_mode = WAL");
 sqlite.pragma("foreign_keys = ON");
 

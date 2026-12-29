@@ -42,14 +42,18 @@ GET {{baseUrl}}/user/{{seedUserId}}
 ### Lista todos os tickets do usuário (criados ou tratados), com dados do atendimento
 GET {{baseUrl}}/user/{{seedUserId}}/tickets
 
-### Cria um chamado, tria com o agente e retorna 201 (exige userId existente)
+### Enfileira um chamado e retorna 201 com o id (repetir a mesma chave retorna 200)
 POST {{baseUrl}}/tickets/add
 Content-Type: application/json
+Idempotency-Key: exemplo-1
 
 {
   "text": "Meu computador não liga",
   "userId": "{{seedUserId}}"
 }
+
+### Acompanha a triagem (use o id retornado acima)
+GET {{baseUrl}}/tickets/jobs/{{ticketId}}
 
 ### Texto inválido deve retornar 400
 POST {{baseUrl}}/tickets/add
@@ -110,4 +114,4 @@ Content-Type: application/json
 # - Body JSON máximo de 16 KB -> 413 Payload too large.
 # - Rate limit: 100 req/min por IP no geral e 20 req/min em POST /user e POST /tickets/add -> 429 Too Many Requests.
 # - IDs (userId e :id) devem ser UUID; textos/limites são validados pelo Zod -> 400 Invalid request body/params.
-# - Falha/timeout na triagem com IA -> 502 Triage service unavailable / 504 Triage service timed out.
+# - Falhas da IA são tratadas pelo worker (retry e, por fim, fila HUMANO); consulte GET /tickets/jobs/:id.

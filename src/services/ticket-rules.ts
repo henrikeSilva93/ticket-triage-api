@@ -1,5 +1,10 @@
 export const HIGH_CRITICALITY_THRESHOLD = 51;
 
+// Usados quando a triagem automática falha em definitivo: vai para a fila HUMANO.
+export const FALLBACK_SCORE = HIGH_CRITICALITY_THRESHOLD;
+export const FALLBACK_CONSIDERATIONS =
+  "Triagem automática indisponível. Score definido por padrão; avalie a criticidade manualmente.";
+
 export type Criticality =
   | "POUCO_CRITICO"
   | "BAIXA_CRITICIDADE"

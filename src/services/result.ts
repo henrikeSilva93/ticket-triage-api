@@ -11,7 +11,16 @@ export type TicketServiceErrorCode =
   | "TICKET_NOT_IN_PROGRESS"
   | "TICKET_UPDATES_LIMIT_REACHED";
 
-export type ServiceErrorCode = UserServiceErrorCode | TicketServiceErrorCode;
+export type TriageJobErrorCode =
+  | "USER_NOT_FOUND"
+  | "JOB_NOT_FOUND"
+  | "IDEMPOTENCY_KEY_CONFLICT"
+  | "JOB_LEASE_LOST";
+
+export type ServiceErrorCode =
+  | UserServiceErrorCode
+  | TicketServiceErrorCode
+  | TriageJobErrorCode;
 
 export type ServiceResult<
   T,

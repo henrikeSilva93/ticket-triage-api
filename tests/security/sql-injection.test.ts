@@ -20,8 +20,8 @@ vi.mock("../../src/ai/triage-agent.js", () => ({
 
 import { buildApp } from "../../src/app.js";
 import { db, sqlite } from "../../src/db/client.js";
-import { ticketHandlers, tickets, users } from "../../src/db/schema.js";
-import { mockRegisterTicket } from "../helpers/triage-mock.js";
+import { ticketHandlers, tickets, triageJobs, users } from "../../src/db/schema.js";
+import { mockRegisterTicket, processTriageQueue } from "../helpers/triage-mock.js";
 import { nextRemoteAddress, SEED_USER_ID } from "./helpers.js";
 
 const SQLI_PAYLOADS = [
@@ -81,6 +81,7 @@ describe("regressão de SQL injection", () => {
 
   beforeEach(() => {
     triageAndRegisterTicketMock.mockReset();
+    db.delete(triageJobs).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -136,9 +137,9 @@ describe("regressão de SQL injection", () => {
       });
 
       expect(response.statusCode).toBe(201);
+      await processTriageQueue();
       expect(triageAndRegisterTicketMock).toHaveBeenCalledWith(
-        payload,
-        SEED_USER_ID,
+        expect.objectContaining({ message: payload }),
       );
 
       const persisted = db.select().from(tickets).all();

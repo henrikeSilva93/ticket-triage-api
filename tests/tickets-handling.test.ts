@@ -20,8 +20,8 @@ vi.mock("../src/ai/triage-agent.js", () => ({
 
 import { buildApp } from "../src/app.js";
 import { db, sqlite } from "../src/db/client.js";
-import { ticketHandlers, tickets, users } from "../src/db/schema.js";
-import { mockRegisterTicket } from "./helpers/triage-mock.js";
+import { ticketHandlers, tickets, triageJobs, users } from "../src/db/schema.js";
+import { mockRegisterTicket, processTriageQueue } from "./helpers/triage-mock.js";
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -116,6 +116,7 @@ describe("rotas de atendimento de tickets", () => {
 
   beforeEach(() => {
     triageAndRegisterTicketMock.mockReset();
+    db.delete(triageJobs).run();
     db.delete(ticketHandlers).run();
     db.delete(tickets).run();
     db.delete(users).where(ne(users.id, SEED_USER_ID)).run();
@@ -746,14 +747,15 @@ describe("rotas de atendimento de tickets", () => {
       });
 
       expect(addResponse.statusCode).toBe(201);
+      await processTriageQueue();
       expect(addResponse.json()).toEqual({
+        id: expect.stringMatching(UUID_REGEX),
         status: "CRIADO",
         text: "Chamado criado com sucesso",
       });
       expect(triageAndRegisterTicketMock).toHaveBeenCalledTimes(1);
       expect(triageAndRegisterTicketMock).toHaveBeenCalledWith(
-        "Servidor crítico fora do ar",
-        creator.id,
+        expect.objectContaining({ message: "Servidor crítico fora do ar" }),
       );
 
       const createdRows = db.select().from(tickets).all();

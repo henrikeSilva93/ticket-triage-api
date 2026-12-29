@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import {
   check,
+  index,
   integer,
   numeric,
   sqliteTable,
   text,
+  uniqueIndex,
 } from "drizzle-orm/sqlite-core";
 
 // Tabela de exemplo apenas para validar o fluxo de migrations.
@@ -93,3 +95,54 @@ export const ticketHandlers = sqliteTable("ticket_handlers", {
 });
 
 export type TicketHandler = typeof ticketHandlers.$inferSelect;
+
+export const TRIAGE_JOB_STATUSES = [
+  "NA_FILA",
+  "PROCESSANDO",
+  "CONCLUIDO",
+  "FALHOU",
+] as const;
+
+// Fila persistente de triagem. O ticket gerado usa o mesmo id do job, então a
+// PK de tickets impede que um job gere mais de um ticket.
+export const triageJobs = sqliteTable(
+  "triage_jobs",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => randomUUID()),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id),
+    message: text("message", { length: 1000 }).notNull(),
+    idempotencyKey: text("idempotency_key", { length: 255 }),
+    status: text("status", { length: 20, enum: TRIAGE_JOB_STATUSES })
+      .notNull()
+      .default("NA_FILA"),
+    attempts: integer("attempts").notNull().default(0),
+    // Epoch em milissegundos.
+    nextRunAt: integer("next_run_at").notNull(),
+    leaseToken: text("lease_token"),
+    lockedUntil: integer("locked_until"),
+    lastError: text("last_error", { length: 50 }),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP`),
+    updatedAt: text("updated_at")
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP`),
+  },
+  (t) => [
+    uniqueIndex("triage_jobs_user_idempotency_key_unique").on(
+      t.userId,
+      t.idempotencyKey,
+    ),
+    index("triage_jobs_status_next_run_at_idx").on(t.status, t.nextRunAt),
+    check(
+      "triage_jobs_status_check",
+      sql`${t.status} in ('NA_FILA', 'PROCESSANDO', 'CONCLUIDO', 'FALHOU')`,
+    ),
+  ],
+);
+
+export type TriageJob = typeof triageJobs.$inferSelect;
